@@ -1,13 +1,38 @@
-from flask import Flask, request, render_template_string, jsonify
+from flask import Flask, request, render_template_string, jsonify, Response
+from functools import wraps
 import replicate
 import os
 import time
 
 app = Flask(__name__)
 
-# Make sure there is a closing quote at the end and no extra spaces/newlines
-# No need to pass api_token, SDK will automatically read the environment variable
-client = replicate.Client()
+# ============================================================
+# 1. BACK OFFICE LOGIN (Change these to your own secret login!)
+# ============================================================
+BACKOFFICE_USER = "juliet"
+BACKOFFICE_PASS = "ChangeThisToAStrongPassword123!"
+
+# ============================================================
+# 2. REPLICATE API KEY
+# Paste your valid r8_... token here (no extra spaces)
+# ============================================================
+REPLICATE_API_KEY = "r8_02jCUVjo2cCVS45Zi6G3GRcXGgv2X01Gjyg"
+
+# Force replicate SDK 0.24.0+ to read the key from environment
+os.environ["REPLICATE_API_TOKEN"] = REPLICATE_API_KEY
+
+# Basic Auth decorator to keep the site private
+def require_auth(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        auth = request.authorization
+        if not auth or auth.username != BACKOFFICE_USER or auth.password != BACKOFFICE_PASS:
+            return Response(
+                'Back Office Login Required', 401,
+                {'WWW-Authenticate': 'Basic realm="InventRender Back Office"'}
+            )
+        return f(*args, **kwargs)
+    return decorated
 
 # Full HTML (complete, no truncation)
 HTML = """<!DOCTYPE html>
@@ -15,6 +40,7 @@ HTML = """<!DOCTYPE html>
 <head>
     <title>AI Media Studio</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex, nofollow">
     <style>
         *{margin:0;padding:0;box-sizing:border-box}
         body{font-family:system-ui;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);min-height:100vh;padding:20px}
@@ -73,29 +99,30 @@ HTML = """<!DOCTYPE html>
 </html>"""
 
 @app.route('/')
+@require_auth
 def home():
     return render_template_string(HTML)
 
 @app.route('/generate', methods=['POST'])
+@require_auth
 def generate():
     data = request.get_json()
     prompt = data.get('prompt')
     if not prompt:
         return jsonify({'success': False, 'error': 'No prompt'})
     try:
-        # Force the client to use the hardcoded key
-        client = replicate.Client(api_token=REPLICATE_API_KEY)
-        # Run the model
+        # SDK 0.24.0+ reads os.environ["REPLICATE_API_TOKEN"]
+        client = replicate.Client()
         prediction = client.run(
             "black-forest-labs/flux-schnell",
             input={"prompt": prompt, "num_outputs": 1, "aspect_ratio": "1:1"}
         )
-        # prediction is a list. The first element may be a string or a FileOutput.
-        # We'll convert it safely.
-        if hasattr(prediction[0], 'url'):
-            image_url = prediction[0].url
+        # Safely convert FileOutput or string URL
+        first = prediction[0]
+        if hasattr(first, 'url'):
+            image_url = first.url
         else:
-            image_url = prediction[0]
+            image_url = str(first)
         return jsonify({'success': True, 'image_url': image_url})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
