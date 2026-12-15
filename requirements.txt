@@ -3,3 +3,4 @@ Flask-Cors
 requests
 stripe
 gunicorn
+werkzeug
