@@ -6,7 +6,8 @@ import time
 app = Flask(__name__)
 
 # Make sure there is a closing quote at the end and no extra spaces/newlines
-REPLICATE_API_KEY = "r8_02jCUVjo2cCVS45Zi6G3GRcXGgv2X01Gjyg"
+# No need to pass api_token, SDK will automatically read the environment variable
+client = replicate.Client()
 
 # Full HTML (complete, no truncation)
 HTML = """<!DOCTYPE html>
