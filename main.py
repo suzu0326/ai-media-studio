@@ -9,7 +9,7 @@ app = Flask(__name__)
 
 # Login credentials (please change)
 BACKOFFICE_USER = "juliet"
-BACKOFFICE_PASS = "undercover!"
+BACKOFFICE_PASS = "undercover"
 
 # Read from Render environment variables, do NOT hardcode the token
 REPLICATE_API_KEY = os.environ.get("REPLICATE_API_TOKEN", "")
