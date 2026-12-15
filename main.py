@@ -3,29 +3,20 @@ import uuid
 import time
 import requests
 from functools import wraps
-from flask import Flask, request, render_template_string, jsonify, Response, send_from_directory, session
+from flask import Flask, request, render_template_string, jsonify, Response, send_from_directory
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "change-this-to-a-random-secret-string")
 
-# ============================================================
-# 1. BACK OFFICE LOGIN (change these!)
-# ============================================================
+# Login credentials (please change)
 BACKOFFICE_USER = "juliet"
-BACKOFFICE_PASS = "undercover"
+BACKOFFICE_PASS = "undercover!"
 
-# ============================================================
-# 2. REPLICATE API KEY (paste your new valid r8_... token here)
-# ============================================================
-REPLICATE_API_KEY = os.environ.get("REPLICATE_API_TOKEN")
+# Read from Render environment variables, do NOT hardcode the token
+REPLICATE_API_KEY = os.environ.get("REPLICATE_API_TOKEN", "")
 
-# Local folder for processed videos
 PROCESSED_FOLDER = os.path.join(os.getcwd(), "processed_videos")
 os.makedirs(PROCESSED_FOLDER, exist_ok=True)
 
-# ============================================================
-# AUTH DECORATOR (Basic Auth for browser privacy)
-# ============================================================
 def require_auth(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -38,9 +29,6 @@ def require_auth(f):
         return f(*args, **kwargs)
     return decorated
 
-# ============================================================
-# FULL DARK-MODE BACK OFFICE HTML
-# ============================================================
 HTML = """<!DOCTYPE html>
 <html>
 <head>
@@ -76,23 +64,20 @@ HTML = """<!DOCTYPE html>
         <h1>🎨 InventRender Back Office</h1>
         <p>Private AI Image &amp; Video Studio</p>
     </div>
-
     <div class="card">
         <h2>🖼️ Image Generator (Flux Schnell)</h2>
-        <textarea id="imagePrompt" rows="3" placeholder="Describe the image you want to create..."></textarea>
+        <textarea id="imagePrompt" rows="3" placeholder="Describe the image..."></textarea>
         <button id="imageBtn" onclick="generateImage()">✨ Generate Image</button>
         <div id="imageResult" class="result"></div>
     </div>
-
     <div class="card">
         <h2>🎬 Video Generator (Wan 2.2 Fast)</h2>
         <textarea id="videoPrompt" rows="3" placeholder="Describe the video scene..."></textarea>
-        <input type="text" id="overlayText" placeholder="Optional text overlay (e.g. What Was Hidden. Disclosed.)">
+        <input type="text" id="overlayText" placeholder="Optional text overlay">
         <input type="text" id="audioUrl" placeholder="Optional audio URL (mp3)">
         <button id="videoBtn" onclick="generateVideo()">🎥 Generate Video</button>
         <div id="videoResult" class="result"></div>
     </div>
-
     <div class="footer">Private Back Office • Powered by Replicate</div>
 </div>
 <script>
@@ -105,17 +90,15 @@ HTML = """<!DOCTYPE html>
         resultDiv.innerHTML='<div class="loading"><div class="loader"></div><p>Creating your image...</p></div>';
         try{
             const resp = await fetch('/admin/quick_generate_api', {
-                method:'POST',
-                headers:{'Content-Type':'application/json'},
+                method:'POST', headers:{'Content-Type':'application/json'},
                 body:JSON.stringify({prompt})
             });
             const data = await resp.json();
-            if(data.success) resultDiv.innerHTML=`<img src="${data.image_url}" alt="Generated Image">`;
+            if(data.success) resultDiv.innerHTML=`<img src="${data.image_url}">`;
             else resultDiv.innerHTML=`<div class="error">❌ ${data.error}</div>`;
-        }catch(e){ resultDiv.innerHTML=`<div class="error">❌ Error: ${e.message}</div>`; }
+        }catch(e){ resultDiv.innerHTML=`<div class="error">❌ ${e.message}</div>`; }
         btn.disabled = false;
     }
-
     async function generateVideo(){
         const prompt = document.getElementById('videoPrompt').value.trim();
         const overlay_text = document.getElementById('overlayText').value.trim();
@@ -124,17 +107,16 @@ HTML = """<!DOCTYPE html>
         const btn = document.getElementById('videoBtn');
         if(!prompt){alert('Please enter a video prompt');return;}
         btn.disabled = true;
-        resultDiv.innerHTML='<div class="loading"><div class="loader"></div><p>Generating video (may take 1–3 minutes)...</p></div>';
+        resultDiv.innerHTML='<div class="loading"><div class="loader"></div><p>Generating video (1–3 mins)...</p></div>';
         try{
             const resp = await fetch('/admin/generate_replicate_video', {
-                method:'POST',
-                headers:{'Content-Type':'application/json'},
+                method:'POST', headers:{'Content-Type':'application/json'},
                 body:JSON.stringify({prompt, overlay_text, audio_url})
             });
             const data = await resp.json();
             if(data.success) resultDiv.innerHTML=`<video controls src="${data.video_url}"></video>`;
             else resultDiv.innerHTML=`<div class="error">❌ ${data.error}</div>`;
-        }catch(e){ resultDiv.innerHTML=`<div class="error">❌ Error: ${e.message}</div>`; }
+        }catch(e){ resultDiv.innerHTML=`<div class="error">❌ ${e.message}</div>`; }
         btn.disabled = false;
     }
 </script>
@@ -146,9 +128,6 @@ HTML = """<!DOCTYPE html>
 def home():
     return render_template_string(HTML)
 
-# ============================================================
-# IMAGE GENERATION ROUTE (Flux Schnell)
-# ============================================================
 @app.route('/admin/quick_generate_api', methods=['POST'])
 @require_auth
 def quick_generate_api():
@@ -161,42 +140,29 @@ def quick_generate_api():
         "Authorization": f"Bearer {REPLICATE_API_KEY}",
         "Content-Type": "application/json"
     }
-    payload = {
-        "input": {
-            "prompt": prompt,
-            "num_outputs": 1,
-            "aspect_ratio": "1:1"
-        }
-    }
+    payload = {"input": {"prompt": prompt, "num_outputs": 1, "aspect_ratio": "1:1"}}
     try:
         resp = requests.post(
             "https://api.replicate.com/v1/models/black-forest-labs/flux-schnell/predictions",
             json=payload, headers=headers, timeout=30
         )
         if resp.status_code not in (200, 201):
-            return jsonify({'success': False, 'error': f'Replicate API error: {resp.status_code} - {resp.text}'}), 500
-
+            return jsonify({'success': False, 'error': f'{resp.status_code} - {resp.text}'}), 500
         pred = resp.json()
         get_url = pred['urls']['get']
-
         for _ in range(30):
             time.sleep(2)
             result = requests.get(get_url, headers=headers, timeout=15).json()
-            status = result.get('status')
-            if status == 'succeeded':
+            if result.get('status') == 'succeeded':
                 output = result.get('output')
                 image_url = output[0] if isinstance(output, list) else output
                 return jsonify({'success': True, 'image_url': image_url})
-            if status in ('failed', 'canceled'):
-                return jsonify({'success': False, 'error': f'Generation failed: {result.get("error")}'}), 500
-
-        return jsonify({'success': False, 'error': 'Timeout waiting for image'}), 504
+            if result.get('status') in ('failed', 'canceled'):
+                return jsonify({'success': False, 'error': result.get('error')}), 500
+        return jsonify({'success': False, 'error': 'Timeout'}), 504
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
-# ============================================================
-# VIDEO GENERATION ROUTE (Wan 2.2 T2V Fast + optional overlay)
-# ============================================================
 @app.route('/admin/generate_replicate_video', methods=['POST'])
 @require_auth
 def admin_generate_replicate_video():
@@ -225,4 +191,29 @@ def admin_generate_replicate_video():
         resp = requests.post(
             "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions",
             json=payload, headers=headers, timeout=30
-       
+        )
+        if resp.status_code not in (200, 201):
+            return jsonify({'success': False, 'error': f'{resp.status_code} - {resp.text}'}), 500
+        pred = resp.json()
+        get_url = pred['urls']['get']
+        video_url = None
+        for _ in range(90):
+            time.sleep(2)
+            result = requests.get(get_url, headers=headers, timeout=15).json()
+            if result.get('status') == 'succeeded':
+                output = result.get('output')
+                video_url = output if isinstance(output, str) else output[0] if output else None
+                break
+            if result.get('status') == 'failed':
+                return jsonify({'success': False, 'error': result.get('error')}), 500
+        if not video_url:
+            return jsonify({'success': False, 'error': 'Timeout or no video'}), 500
+
+        # Simple version: return Replicate video directly (no local MoviePy processing)
+        return jsonify({'success': True, 'video_url': video_url})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+if __name__ == '__main__':
+    port = int(os.environ.get('PORT', 5000))
+    app.run(host='0.0.0.0', port=port)
