@@ -6,7 +6,7 @@ import time
 app = Flask(__name__)
 
 # Your API key (hardcoded temporarily to eliminate env var issues)
-REPLICATE_API_KEY = "r8_4X9ZRVMvMt97AlwVkdSudQqD6OAq01Vr0mhEsm"
+REPLICATE_API_KEY = "r8_e02dcfdd8f6c4c4b115ca08f6748431d
 
 # Full HTML (complete, no truncation)
 HTML = """<!DOCTYPE html>
