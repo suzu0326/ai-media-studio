@@ -1,219 +1,903 @@
-import os
-import uuid
-import time
+from flask import Flask, request, render_template_string, redirect, url_for, session, jsonify
+from flask_cors import CORS
 import requests
-from functools import wraps
-from flask import Flask, request, render_template_string, jsonify, Response, send_from_directory
+import time
+import sqlite3
+import hashlib
+import json
+import stripe
+import secrets
+import random
+import os
 
 app = Flask(__name__)
 
-# Login credentials (please change)
-BACKOFFICE_USER = "juliet"
-BACKOFFICE_PASS = "undercover"
+# ========== ENVIRONMENT VARIABLES ==========
+REPLICATE_API_KEY = os.environ.get("REPLICATE_API_KEY") or os.environ.get("REPLICATE_API_TOKEN")
+STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY")
+ADMIN_PASSWORD_HASH = hashlib.sha256(os.environ.get("ADMIN_PASSWORD", "default").encode()).hexdigest()
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(16))
 
-# Read from Render environment variables, do NOT hardcode the token
-REPLICATE_API_KEY = os.environ.get("REPLICATE_API_TOKEN", "")
+CORS(app, supports_credentials=True)
 
-PROCESSED_FOLDER = os.path.join(os.getcwd(), "processed_videos")
-os.makedirs(PROCESSED_FOLDER, exist_ok=True)
+# ========== DATABASE SETUP ==========
+def get_db():
+    conn = sqlite3.connect('orders.db', check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
 
-def require_auth(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        auth = request.authorization
-        if not auth or auth.username != BACKOFFICE_USER or auth.password != BACKOFFICE_PASS:
-            return Response(
-                "Back Office Login Required", 401,
-                {"WWW-Authenticate": 'Basic realm="InventRender Back Office"'}
-            )
-        return f(*args, **kwargs)
-    return decorated
+def init_db():
+    conn = get_db()
+    c = conn.cursor()
 
-HTML = """<!DOCTYPE html>
+    c.execute('''CREATE TABLE IF NOT EXISTS customers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_id TEXT UNIQUE,
+        email TEXT UNIQUE,
+        password_hash TEXT,
+        full_name TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+
+    c.execute('''CREATE TABLE IF NOT EXISTS credits (
+        customer_id INTEGER,
+        balance INTEGER DEFAULT 0,
+        FOREIGN KEY(customer_id) REFERENCES customers(id)
+    )''')
+
+    c.execute('''CREATE TABLE IF NOT EXISTS user_credits (
+        email TEXT PRIMARY KEY,
+        credits INTEGER DEFAULT 0
+    )''')
+
+    c.execute('''CREATE TABLE IF NOT EXISTS orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_id INTEGER,
+        customer_email TEXT,
+        customer_ideas TEXT,
+        product_name TEXT,
+        status TEXT DEFAULT 'pending',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+
+    c.execute('''CREATE TABLE IF NOT EXISTS order_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id INTEGER,
+        customer_idea TEXT,
+        expanded_prompt TEXT,
+        generated_image_url TEXT,
+        status TEXT DEFAULT 'pending',
+        FOREIGN KEY(order_id) REFERENCES orders(id)
+    )''')
+
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# ========== HELPER FUNCTIONS ==========
+def generate_customer_id():
+    while True:
+        cid = f"INV-{random.randint(1000, 9999)}"
+        conn = get_db()
+        c = conn.cursor()
+        c.execute('SELECT id FROM customers WHERE customer_id = ?', (cid,))
+        if not c.fetchone():
+            conn.close()
+            return cid
+        conn.close()
+
+def get_customer_by_email(email):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT id, customer_id, email, password_hash FROM customers WHERE email = ?', (email,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+def get_customer_by_id_or_email(identifier):
+    conn = get_db()
+    c = conn.cursor()
+    if identifier.startswith('INV-'):
+        c.execute('SELECT id, customer_id, email, password_hash FROM customers WHERE customer_id = ?', (identifier,))
+    else:
+        c.execute('SELECT id, customer_id, email, password_hash FROM customers WHERE email = ?', (identifier,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+def get_customer_credit_balance(customer_id):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT balance FROM credits WHERE customer_id = ?', (customer_id,))
+    row = c.fetchone()
+    if not row:
+        c.execute('INSERT INTO credits (customer_id, balance) VALUES (?, 0)', (customer_id,))
+        conn.commit()
+        balance = 0
+    else:
+        balance = row[0]
+    conn.close()
+    return balance
+
+def add_customer_credits(customer_id, amount):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('INSERT INTO credits (customer_id, balance) VALUES (?, ?) ON CONFLICT(customer_id) DO UPDATE SET balance = balance + ?',
+              (customer_id, amount, amount))
+    conn.commit()
+    conn.close()
+
+def deduct_customer_credits(customer_id, amount):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('UPDATE credits SET balance = balance - ? WHERE customer_id = ? AND balance >= ?', (amount, customer_id, amount))
+    updated = c.rowcount
+    conn.commit()
+    conn.close()
+    return updated > 0
+
+def get_guest_credit_balance(email):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT credits FROM user_credits WHERE email = ?', (email,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+def add_guest_credits(email, amount):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('INSERT INTO user_credits (email, credits) VALUES (?, ?) ON CONFLICT(email) DO UPDATE SET credits = credits + ?',
+              (email, amount, amount))
+    conn.commit()
+    conn.close()
+
+def deduct_guest_credits(email, amount):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('UPDATE user_credits SET credits = credits - ? WHERE email = ? AND credits >= ?', (amount, email, amount))
+    updated = c.rowcount
+    conn.commit()
+    conn.close()
+    return updated > 0
+
+def get_credit_balance(email):
+    balance = get_guest_credit_balance(email)
+    if balance > 0:
+        return balance
+    customer = get_customer_by_email(email)
+    if customer:
+        return get_customer_credit_balance(customer[0])
+    return 0
+
+def deduct_credits(email, amount):
+    if deduct_guest_credits(email, amount):
+        return True
+    customer = get_customer_by_email(email)
+    if customer and deduct_customer_credits(customer[0], amount):
+        return True
+    return False
+
+def add_credits(email, amount):
+    customer = get_customer_by_email(email)
+    if customer:
+        add_customer_credits(customer[0], amount)
+    else:
+        add_guest_credits(email, amount)
+
+# ========== CUSTOMER ROUTES ==========
+@app.route('/api/signup', methods=['POST'])
+def signup():
+    data = request.json
+    email = data.get('email', '').strip().lower()
+    password = data.get('password', '')
+    if not email or len(password) < 6:
+        return jsonify({'success': False, 'error': 'Valid email and password (min 6 characters) required'}), 400
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT id FROM customers WHERE email = ?', (email,))
+    if c.fetchone():
+        conn.close()
+        return jsonify({'success': False, 'error': 'Email already registered'}), 400
+    hashed = hashlib.sha256(password.encode()).hexdigest()
+    customer_id_str = generate_customer_id()
+    c.execute('INSERT INTO customers (customer_id, email, password_hash) VALUES (?, ?, ?)', (customer_id_str, email, hashed))
+    cust_id = c.lastrowid
+    guest_credits = get_guest_credit_balance(email)
+    if guest_credits > 0:
+        add_customer_credits(cust_id, guest_credits)
+        deduct_guest_credits(email, guest_credits)
+    else:
+        c.execute('INSERT INTO credits (customer_id, balance) VALUES (?, 5)', (cust_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True, 'customer_id': customer_id_str, 'email': email, 'credits': get_credit_balance(email)})
+
+@app.route('/api/login', methods=['POST'])
+def login():
+    data = request.json
+    identifier = data.get('identifier', '').strip()
+    password = data.get('password', '')
+    if not identifier or not password:
+        return jsonify({'success': False, 'error': 'Email/Customer ID and password required'}), 400
+    row = get_customer_by_id_or_email(identifier)
+    if not row:
+        return jsonify({'success': False, 'error': 'Invalid credentials'}), 401
+    cust_id, cust_id_str, email, hashed = row
+    if hashlib.sha256(password.encode()).hexdigest() != hashed:
+        return jsonify({'success': False, 'error': 'Invalid credentials'}), 401
+    balance = get_customer_credit_balance(cust_id)
+    guest_credits = get_guest_credit_balance(email)
+    if guest_credits > 0:
+        add_customer_credits(cust_id, guest_credits)
+        deduct_guest_credits(email, guest_credits)
+        balance += guest_credits
+    return jsonify({'success': True, 'customer_id': cust_id_str, 'email': email, 'credits': balance})
+
+@app.route('/api/customer/credits', methods=['GET'])
+def get_credits():
+    identifier = request.args.get('identifier')
+    if not identifier:
+        return jsonify({'error': 'Customer ID or email required'}), 400
+    row = get_customer_by_id_or_email(identifier)
+    if row:
+        return jsonify({'credits': get_customer_credit_balance(row[0])})
+    return jsonify({'credits': get_guest_credit_balance(identifier)})
+
+@app.route('/api/batch-order', methods=['POST'])
+def batch_order():
+    data = request.get_json()
+    if not data:
+        return jsonify({'success': False, 'error': 'Invalid JSON'}), 400
+    email = data.get('email')
+    ideas = data.get('prompts', [])
+    product = data.get('product', '20 AI Product Photos')
+    use_credits = data.get('use_credits', False)
+
+    if not email or not ideas:
+        return jsonify({'success': False, 'error': 'Email and ideas required'}), 400
+    if len(ideas) > 20:
+        return jsonify({'success': False, 'error': 'Maximum 20 images'}), 400
+
+    if use_credits:
+        balance = get_credit_balance(email)
+        if balance < len(ideas):
+            return jsonify({'success': False, 'error': f'Insufficient credits. You have {balance} credits, need {len(ideas)}.'}), 402
+        deduct_credits(email, len(ideas))
+
+    conn = get_db()
+    c = conn.cursor()
+    ideas_json = json.dumps(ideas)
+    customer = get_customer_by_email(email)
+    customer_id = customer[0] if customer else None
+
+    c.execute('INSERT INTO orders (customer_id, customer_email, customer_ideas, product_name, status) VALUES (?, ?, ?, ?, ?)',
+              (customer_id, email, ideas_json, product, 'pending'))
+    order_id = c.lastrowid
+
+    for idea in ideas:
+        c.execute('INSERT INTO order_items (order_id, customer_idea) VALUES (?, ?)', (order_id, idea))
+
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True, 'order_id': order_id, 'image_count': len(ideas)})
+
+# ========== STRIPE ==========
+stripe.api_key = STRIPE_SECRET_KEY
+
+@app.route('/create-checkout-session', methods=['POST'])
+def create_checkout_session():
+    data = request.json
+    email = data.get('email')
+    credits = data.get('credits', 20)
+    amount = data.get('amount', 9.99)
+    if not email:
+        return jsonify({'error': 'Email required'}), 400
+    try:
+        checkout_session = stripe.checkout.Session.create(
+            customer_email=email,
+            payment_method_types=['card'],
+            line_items=[{
+                'price_data': {
+                    'currency': 'usd',
+                    'product_data': {'name': f'{credits} AI Credits'},
+                    'unit_amount': int(amount * 100),
+                },
+                'quantity': 1,
+            }],
+            mode='payment',
+            success_url=request.host_url + 'success?session_id={CHECKOUT_SESSION_ID}',
+            cancel_url=request.host_url + 'cancel',
+            metadata={'email': email, 'credits': str(credits)}
+        )
+        return jsonify({'url': checkout_session.url})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+@app.route('/webhook', methods=['POST'])
+def stripe_webhook():
+    payload = request.get_data(as_text=True)
+    try:
+        event = json.loads(payload)
+        if event['type'] == 'checkout.session.completed':
+            session_data = event['data']['object']
+            email = session_data['metadata']['email']
+            credits = int(session_data['metadata']['credits'])
+            add_credits(email, credits)
+        return '', 200
+    except:
+        return '', 400
+
+@app.route('/success')
+def success():
+    return '<html><body style="text-align:center;padding:50px"><h2>✅ Payment Successful!</h2><p>Credits added to your account.</p><a href="/admin">Return to InventRender</a></body></html>'
+
+@app.route('/cancel')
+def cancel():
+    return '<html><body style="text-align:center;padding:50px"><h2>Payment Cancelled</h2><p>No charges were made.</p><a href="/admin">Return to InventRender</a></body></html>'
+
+# ========== ADMIN TEMPLATES (EXACT PYTHON UI) ==========
+ADMIN_LOGIN_PAGE = """
+<!DOCTYPE html>
+<html>
+<head><title>Admin Login</title>
+<style>
+    body{font-family:system-ui;background:#667eea;padding:20px}
+    .container{max-width:400px;margin:100px auto;background:white;padding:30px;border-radius:24px}
+    input{width:100%;padding:10px;margin:10px 0;border-radius:8px;border:1px solid #ccc}
+    button{background:#667eea;color:white;padding:10px;border:none;border-radius:8px;width:100%}
+</style>
+</head>
+<body>
+<div class="container">
+    <h2>Admin Login</h2>
+    <form method="post">
+        <input type="password" name="password" placeholder="Password" required>
+        <button type="submit">Login</button>
+    </form>
+</div>
+</body>
+</html>
+"""
+
+ADMIN_BASE = """
+<!DOCTYPE html>
 <html>
 <head>
-    <title>InventRender Back Office</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="robots" content="noindex, nofollow">
+    <title>Admin – InventRender</title>
     <style>
         *{margin:0;padding:0;box-sizing:border-box}
-        body{font-family:system-ui;background:#0f172a;color:#e2e8f0;min-height:100vh;padding:24px}
-        .container{max-width:900px;margin:0 auto}
-        .header{text-align:center;margin-bottom:28px}
-        .header h1{font-size:2.2em;color:#818cf8}
-        .header p{color:#94a3b8;margin-top:6px}
-        .card{background:#1e293b;border:1px solid #334155;border-radius:18px;padding:24px;margin-bottom:20px}
-        .card h2{color:#a5b4fc;margin-bottom:16px}
-        textarea,input[type="text"]{width:100%;padding:12px;border:1px solid #475569;border-radius:10px;background:#0f172a;color:#e2e8f0;font-size:15px;font-family:inherit;margin-bottom:12px}
-        textarea{resize:vertical}
-        button{width:100%;background:#6366f1;color:#fff;border:none;padding:14px;border-radius:10px;font-size:16px;font-weight:600;cursor:pointer}
-        button:hover{background:#4f46e5}
-        button:disabled{opacity:0.6;cursor:not-allowed}
-        .result{margin-top:20px;text-align:center;min-height:150px}
-        .result img,.result video{max-width:100%;border-radius:12px}
-        .loading{text-align:center;padding:24px;color:#94a3b8}
-        .loader{display:inline-block;width:36px;height:36px;border:4px solid #334155;border-top:4px solid #818cf8;border-radius:50%;animation:spin 1s linear infinite}
-        @keyframes spin{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}
-        .error{background:#450a0a;color:#fca5a5;padding:12px;border-radius:10px}
-        .footer{text-align:center;color:#64748b;font-size:12px;margin-top:20px}
+        body{font-family:system-ui;background:#f0f2f5;padding:20px}
+        .container{max-width:1400px;margin:0 auto}
+        h1{color:#667eea;margin-bottom:20px}
+        .logout{float:right;color:#667eea;text-decoration:none}
+        .tabs{display:flex;gap:10px;margin-bottom:20px;border-bottom:2px solid #ddd;padding-bottom:10px}
+        .tab{background:#e9ecef;padding:10px 20px;border-radius:8px 8px 0 0;cursor:pointer;text-decoration:none;color:#333}
+        .tab.active{background:#667eea;color:white}
+        .tab-content{background:white;border-radius:12px;padding:20px;box-shadow:0 2px 8px rgba(0,0,0,0.1)}
+        button{padding:8px 16px;margin:4px;cursor:pointer;border-radius:6px;border:none}
+        .btn-primary{background:#667eea;color:white}
+        .btn-success{background:#28a745;color:white}
+        .btn-warning{background:#ffc107;color:#333}
+        .modal{display:none;position:fixed;z-index:1000;left:0;top:0;width:100%;height:100%;background-color:rgba(0,0,0,0.9)}
+        .modal-content{margin:auto;display:block;max-width:90%;max-height:90%}
+        .close{position:absolute;top:15px;right:35px;color:#f1f1f1;font-size:40px;cursor:pointer}
+        .image-thumb{max-width:80px;max-height:80px;cursor:pointer;border-radius:6px}
+        table{width:100%;border-collapse:collapse}
+        th,td{padding:12px;border:1px solid #ddd;text-align:left}
+        th{background:#667eea;color:white}
+        .status-pending{color:orange;font-weight:bold}
+        .status-generated{color:blue}
+        textarea{width:100%;padding:8px;border-radius:6px;border:1px solid #ddd}
     </style>
 </head>
 <body>
 <div class="container">
-    <div class="header">
-        <h1>🎨 InventRender Back Office</h1>
-        <p>Private AI Image &amp; Video Studio</p>
-    </div>
-    <div class="card">
-        <h2>🖼️ Image Generator (Flux Schnell)</h2>
-        <textarea id="imagePrompt" rows="3" placeholder="Describe the image..."></textarea>
-        <button id="imageBtn" onclick="generateImage()">✨ Generate Image</button>
-        <div id="imageResult" class="result"></div>
-    </div>
-    <div class="card">
-        <h2>🎬 Video Generator (Wan 2.2 Fast)</h2>
-        <textarea id="videoPrompt" rows="3" placeholder="Describe the video scene..."></textarea>
-        <input type="text" id="overlayText" placeholder="Optional text overlay">
-        <input type="text" id="audioUrl" placeholder="Optional audio URL (mp3)">
-        <button id="videoBtn" onclick="generateVideo()">🎥 Generate Video</button>
-        <div id="videoResult" class="result"></div>
-    </div>
-    <div class="footer">Private Back Office • Powered by Replicate</div>
+    <h1>🔧 InventRender Admin</h1>
+    <a href="/admin/logout" class="logout">Logout</a><div class="tabs">
+    <a href="/admin/dashboard" class="tab">📋 Orders</a>
+    <a href="/admin/quick_generate" class="tab">✨ Quick Generate</a>
+    <a href="/admin/video_replicate" class="tab">🎬 AI Video Generator</a>
+    <a href="/admin/credits" class="tab">💰 Credits</a>
 </div>
+    <div class="tab-content">
+        {% block content %}{% endblock %}
+    </div>
+</div>
+
+<div id="imageModal" class="modal">
+    <span class="close">&times;</span>
+    <img class="modal-content" id="modalImage">
+</div>
+
 <script>
-    async function generateImage(){
-        const prompt = document.getElementById('imagePrompt').value.trim();
-        const resultDiv = document.getElementById('imageResult');
-        const btn = document.getElementById('imageBtn');
-        if(!prompt){alert('Please enter a prompt');return;}
-        btn.disabled = true;
-        resultDiv.innerHTML='<div class="loading"><div class="loader"></div><p>Creating your image...</p></div>';
-        try{
-            const resp = await fetch('/admin/quick_generate_api', {
-                method:'POST', headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({prompt})
-            });
-            const data = await resp.json();
-            if(data.success) resultDiv.innerHTML=`<img src="${data.image_url}">`;
-            else resultDiv.innerHTML=`<div class="error">❌ ${data.error}</div>`;
-        }catch(e){ resultDiv.innerHTML=`<div class="error">❌ ${e.message}</div>`; }
-        btn.disabled = false;
+    var modal = document.getElementById('imageModal');
+    var modalImg = document.getElementById('modalImage');
+    var span = document.getElementsByClassName('close')[0];
+
+    function showImage(url) {
+        if(modal) { modal.style.display = 'block'; modalImg.src = url; }
     }
-    async function generateVideo(){
-        const prompt = document.getElementById('videoPrompt').value.trim();
-        const overlay_text = document.getElementById('overlayText').value.trim();
-        const audio_url = document.getElementById('audioUrl').value.trim();
-        const resultDiv = document.getElementById('videoResult');
-        const btn = document.getElementById('videoBtn');
-        if(!prompt){alert('Please enter a video prompt');return;}
-        btn.disabled = true;
-        resultDiv.innerHTML='<div class="loading"><div class="loader"></div><p>Generating video (1–3 mins)...</p></div>';
-        try{
-            const resp = await fetch('/admin/generate_replicate_video', {
-                method:'POST', headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({prompt, overlay_text, audio_url})
-            });
-            const data = await resp.json();
-            if(data.success) resultDiv.innerHTML=`<video controls src="${data.video_url}"></video>`;
-            else resultDiv.innerHTML=`<div class="error">❌ ${data.error}</div>`;
-        }catch(e){ resultDiv.innerHTML=`<div class="error">❌ ${e.message}</div>`; }
-        btn.disabled = false;
+    if(span) span.onclick = function() { if(modal) modal.style.display = 'none'; };
+    window.onclick = function(event) { if (event.target == modal) modal.style.display = 'none'; };
+
+    function expandPrompt(orderId, itemId, customerIdea) {
+        fetch('/admin/expand_prompt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ order_id: orderId, item_id: itemId, customer_idea: customerIdea })
+        })
+        .then(response => response.json())
+        .then(data => {
+            if (data.expanded_prompt) {
+                document.getElementById(`prompt_${orderId}_${itemId}`).value = data.expanded_prompt;
+                alert('Prompt expanded! Review and save.');
+            } else { alert('Error: ' + data.error); }
+        });
+    }
+
+    function updatePrompt(orderId, itemId) {
+        var newPrompt = document.getElementById(`prompt_${orderId}_${itemId}`).value;
+        fetch('/admin/update_prompt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ order_id: orderId, item_id: itemId, expanded_prompt: newPrompt })
+        })
+        .then(response => response.json())
+        .then(data => {
+            if (data.success) alert('Prompt saved!');
+            else alert('Error: ' + data.error);
+        });
+    }
+
+    function generateImage(orderId, itemId) {
+        var prompt = document.getElementById(`prompt_${orderId}_${itemId}`).value;
+        if (!prompt) { alert('Please enter or expand a prompt first.'); return; }
+        alert('Generating image. This may take 10-20 seconds.');
+        fetch('/admin/generate_single', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ order_id: orderId, item_id: itemId, prompt: prompt })
+        })
+        .then(response => response.json())
+        .then(data => {
+            if (data.success) { alert('Image generated!'); location.reload(); }
+            else { alert('Error: ' + data.error); }
+        });
     }
 </script>
 </body>
-</html>"""
+</html>
+"""
 
-@app.route('/')
-@require_auth
-def home():
-    return render_template_string(HTML)
+DASHBOARD_CONTENT = """
+<h2>📋 Orders</h2>
+{% for order in orders %}
+<div style="background:#f8f9fa; border-radius:12px; margin-bottom:30px; padding:15px;">
+    <h3>Order #{{ order[0] }} – {{ order[3] }} <span style="color:{{ 'orange' if order[4]=='pending' else 'blue' }}">({{ order[4] }})</span></h3>
+    <p><strong>Customer:</strong> {{ order[1] }}</p>
+    <p><strong>Created:</strong> {{ order[5] }}</p>
+    <h4>Images</h4>
+    <table border="1" cellpadding="8" style="width:100%; border-collapse:collapse;">
+        <thead>
+            <tr><th>#</th><th>Customer Idea</th><th>Expanded Prompt</th><th>Status</th><th>Image</th><th>Actions</th></tr>
+        </thead>
+        <tbody>
+        {% for item in order[6] %}
+        <tr>
+            <td>{{ loop.index }}</td>
+            <td>{{ item[1] }}</td>
+            <td><textarea id="prompt_{{ order[0] }}_{{ item[0] }}" rows="3" style="width:100%;">{{ item[2] or '' }}</textarea></td>
+            <td class="status-{{ item[3] }}">{{ item[3] }}</td>
+            <td>{% if item[4] %}<img src="{{ item[4] }}" class="image-thumb" onclick="showImage('{{ item[4] }}')">{% else %}No image{% endif %}</td>
+            <td>
+                <button class="btn-warning" onclick="expandPrompt({{ order[0] }}, {{ item[0] }}, '{{ item[1]|replace("'", "\\'") }}')">✨ Expand</button>
+                <button class="btn-primary" onclick="updatePrompt({{ order[0] }}, {{ item[0] }})">💾 Save</button>
+                <button class="btn-success" onclick="generateImage({{ order[0] }}, {{ item[0] }})">🎨 Generate</button>
+                {% if item[4] %}<a href="{{ item[4] }}" download><button>📥 Download</button></a>{% endif %}
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    <form method="post" action="/admin/mark_delivered">
+        <input type="hidden" name="order_id" value="{{ order[0] }}">
+        <button class="btn-primary" type="submit">✅ Mark Delivered</button>
+    </form>
+</div>
+{% endfor %}
+"""
 
-@app.route('/admin/quick_generate_api', methods=['POST'])
-@require_auth
-def quick_generate_api():
-    data = request.get_json(silent=True) or {}
-    prompt = data.get('prompt', '').strip()
-    if not prompt:
-        return jsonify({'success': False, 'error': 'No prompt'}), 400
+QUICK_GENERATE_CONTENT = """
+<h2>✨ Quick Generate – For Your Own Use</h2>
+<div style="margin-bottom:15px;">
+    <input type="text" id="quickPrompt" placeholder="Enter prompt..." style="width:70%; padding:10px; border-radius:8px; margin-right:10px;">
+    <select id="quickStyle" style="padding:10px; border-radius:8px;">
+        <option value="">Default</option>
+        <option value="realistic">Realistic</option>
+        <option value="artistic">Artistic</option>
+        <option value="cyberpunk">Cyberpunk</option>
+        <option value="fantasy">Fantasy</option>
+    </select>
+    <button id="quickGenerateBtn" class="btn-primary" style="padding:10px 20px;">🎨 Generate</button>
+</div>
+<div id="quickLoading" style="display:none; margin:20px 0;">Generating... (10-20 seconds)</div>
+<div id="quickResult" style="display:none; margin-top:20px; text-align:center;">
+    <img id="quickImage" style="max-width:100%; border-radius:12px;">
+    <div><a id="quickDownloadLink" download><button class="btn-success">📥 Download</button></a> <button id="quickClearBtn" class="btn-warning">🗑 Clear</button></div>
+</div>
+<script>
+    document.getElementById('quickGenerateBtn').onclick = function() {
+        var prompt = document.getElementById('quickPrompt').value;
+        var style = document.getElementById('quickStyle').value;
+        if (!prompt) { alert('Enter a prompt'); return; }
+        if (style) prompt = prompt + " Style: " + style;
+        this.disabled = true;
+        document.getElementById('quickLoading').style.display = 'block';
+        fetch('/admin/quick_generate_api', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            credentials: 'include',
+            body: JSON.stringify({prompt: prompt})
+        })
+        .then(r => r.json())
+        .then(data => {
+            document.getElementById('quickLoading').style.display = 'none';
+            if (data.success) {
+                document.getElementById('quickImage').src = data.image_url;
+                document.getElementById('quickDownloadLink').href = data.image_url;
+                document.getElementById('quickResult').style.display = 'block';
+            } else alert('Error: ' + data.error);
+            this.disabled = false;
+        });
+    };
+    document.getElementById('quickClearBtn').onclick = function() {
+        document.getElementById('quickPrompt').value = '';
+        document.getElementById('quickResult').style.display = 'none';
+    };
+</script>
+"""
 
-    headers = {
-        "Authorization": f"Bearer {REPLICATE_API_KEY}",
-        "Content-Type": "application/json"
-    }
-    payload = {"input": {"prompt": prompt, "num_outputs": 1, "aspect_ratio": "1:1"}}
+CREDITS_CONTENT = """
+<h2>💰 Customer Credits</h2>
+<table border="1" cellpadding="8" style="width:100%; border-collapse:collapse;">
+    <thead>
+        <tr><th>Customer ID</th><th>Email</th><th>Credits</th><th>Created</th></tr>
+    </thead>
+    <tbody>
+    {% for cust in customers %}
+    <tr>
+        <td>{{ cust[0] }}</td>
+        <td>{{ cust[1] }}</td>
+        <td>{{ cust[2] }}</td>
+        <td>{{ cust[3] }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+</table>
+"""
+
+REPLICATE_VIDEO_CONTENT = """
+<h2>🎬 AI Video Generation</h2>
+<p style="color:#666;">Generate videos from text using different AI models. If Google Veo rejects your prompt, try Wan or Kling.</p>
+
+<div style="margin-bottom:20px; padding:15px; background:#f0f7ff; border-radius:12px;">
+    <h3>⚠️ Important Note</h3>
+    <p>Google Veo has strict content filters that may block certain prompts. If you get a "sensitive content" error, try:</p>
+    <ul>
+        <li><strong>Wan 2.2</strong> - Open source, less restrictive, great cinematic quality</li>
+        <li><strong>Kling 2.1</strong> - Master quality, good with complex scenes</li>
+    </ul>
+</div>
+
+<div style="margin-bottom:15px;">
+    <label>Select AI Model:</label>
+    <select id="modelSelect" style="width:100%; padding:10px; border-radius:8px; margin-bottom:15px;">
+        <option value="wan">🎬 Wan 2.2 (Recommended - Less restrictive)</option>
+        <option value="veo">🎥 Google Veo 3 (Strict filtering - may reject prompts)</option>
+        <option value="kling">🎞️ Kling 2.1 (Good cinematic quality)</option>
+        <option value="hailuo">🎨 Hailuo 02 (Balanced quality)</option>
+    </select>
+
+    <label>Prompt:</label>
+    <input type="text" id="videoPrompt" placeholder="Describe the video..." style="width:100%; padding:10px; border-radius:8px; margin-bottom:10px;">
+    <br>
+    <label>Text to overlay (bottom of video):</label>
+    <input type="text" id="overlayText" placeholder="e.g., What Was Hidden. Disclosed." value="What Was Hidden. Disclosed." style="width:100%; padding:10px; border-radius:8px; margin-bottom:10px;">
+    <br>
+    <button id="generateVideoBtn" class="btn-primary" style="padding:10px 20px;">🎥 Generate Video</button>
+</div>
+
+<div id="videoLoading" style="display:none; margin:20px 0; background:#e9ecef; padding:15px; border-radius:8px;">
+    🎬 Generating video... This takes 2-3 minutes. Please do not close the page.
+</div>
+
+<div id="videoResult" style="display:none; margin-top:20px;">
+    <h3>Generated Video</h3>
+    <div style="position: relative; display: inline-block;">
+        <video id="generatedVideo" controls autoplay loop style="max-width:100%; border-radius:12px;"></video>
+        <div id="videoOverlay" style="position: absolute; bottom: 10px; left: 0; right: 0; text-align: center; color: white; text-shadow: 1px 1px 0 black; font-size: 18px; pointer-events: none;"></div>
+    </div>
+    <br>
+    <a id="videoDownloadLink" download><button class="btn-success">📥 Download MP4</button></a>
+    <button id="clearVideoBtn" class="btn-warning">🗑 Clear</button>
+</div>
+
+<script>
+    document.getElementById('generateVideoBtn').onclick = async function() {
+        var prompt = document.getElementById('videoPrompt').value.trim();
+        var overlayText = document.getElementById('overlayText').value;
+        var model = document.getElementById('modelSelect').value;
+
+        if (!prompt) { alert('Please enter a prompt'); return; }
+
+        this.disabled = true;
+        document.getElementById('videoLoading').style.display = 'block';
+        document.getElementById('videoResult').style.display = 'none';
+
+        try {
+            const response = await fetch('/admin/generate_replicate_video', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                credentials: 'include',
+                body: JSON.stringify({ prompt: prompt, model: model })
+            });
+            const data = await response.json();
+
+            if (data.success && data.video_url) {
+                const videoUrl = data.video_url;
+                const videoElem = document.getElementById('generatedVideo');
+                videoElem.src = videoUrl;
+                videoElem.load();
+                document.getElementById('videoDownloadLink').href = videoUrl;
+                document.getElementById('videoOverlay').innerText = overlayText;
+                document.getElementById('videoResult').style.display = 'block';
+            } else {
+                alert('Error: ' + (data.error || 'No video URL returned'));
+            }
+        } catch (err) {
+            alert('Request failed: ' + err.message);
+        } finally {
+            this.disabled = false;
+            document.getElementById('videoLoading').style.display = 'none';
+        }
+    };
+
+    document.getElementById('clearVideoBtn').onclick = function() {
+        document.getElementById('videoPrompt').value = '';
+        document.getElementById('overlayText').value = 'What Was Hidden. Disclosed.';
+        document.getElementById('videoResult').style.display = 'none';
+        document.getElementById('generatedVideo').src = '';
+        document.getElementById('videoOverlay').innerText = '';
+    };
+</script>
+"""
+
+# ========== ADMIN ROUTES ==========
+@app.route('/admin', methods=['GET', 'POST'])
+def admin_login():
+    if request.method == 'POST':
+        pwd = request.form['password']
+        if hashlib.sha256(pwd.encode()).hexdigest() == ADMIN_PASSWORD_HASH:
+            session['admin'] = True
+            return redirect(url_for('admin_dashboard'))
+        return "Wrong password", 401
+    return render_template_string(ADMIN_LOGIN_PAGE)
+
+@app.route('/admin/dashboard')
+def admin_dashboard():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT id, customer_email, customer_ideas, product_name, status, created_at FROM orders ORDER BY created_at DESC')
+    orders_raw = c.fetchall()
+    orders = []
+    for order in orders_raw:
+        c.execute('SELECT id, customer_idea, expanded_prompt, status, generated_image_url FROM order_items WHERE order_id = ?', (order[0],))
+        items = c.fetchall()
+        orders.append((order[0], order[1], order[2], order[3], order[4], order[5], items))
+    conn.close()
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', DASHBOARD_CONTENT), orders=orders)
+
+@app.route('/admin/quick_generate')
+def quick_generate():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', QUICK_GENERATE_CONTENT))
+
+@app.route('/admin/credits')
+def admin_credits():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('''SELECT c.customer_id, c.email, cr.balance, c.created_at FROM customers c JOIN credits cr ON c.id = cr.customer_id ORDER BY c.created_at DESC''')
+    customers = c.fetchall()
+    conn.close()
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', CREDITS_CONTENT), customers=customers)
+
+@app.route('/admin/video_replicate')
+def admin_video_replicate():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', REPLICATE_VIDEO_CONTENT))
+
+@app.route('/admin/expand_prompt', methods=['POST'])
+def expand_prompt():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.json
+    customer_idea = data.get('customer_idea', '')
+    expanded = f'High quality, detailed, photorealistic image: {customer_idea}. Professional lighting, sharp focus, 4K resolution.'
+    return jsonify({'expanded_prompt': expanded})
+
+@app.route('/admin/update_prompt', methods=['POST'])
+def update_prompt():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.json
+    conn = get_db()
+    conn.execute('UPDATE order_items SET expanded_prompt = ? WHERE id = ?', (data.get('expanded_prompt', ''), data.get('item_id')))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+@app.route('/admin/generate_single', methods=['POST'])
+def generate_single():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.json
+    prompt = data.get('prompt', '')
+    item_id = data.get('item_id')
     try:
+        headers = {"Authorization": f"Bearer {REPLICATE_API_KEY}", "Content-Type": "application/json"}
+        payload = {"input": {"prompt": prompt, "num_outputs": 1, "aspect_ratio": "1:1"}}
         resp = requests.post(
             "https://api.replicate.com/v1/models/black-forest-labs/flux-schnell/predictions",
-            json=payload, headers=headers, timeout=30
+            json=payload, headers=headers, timeout=60
         )
         if resp.status_code not in (200, 201):
-            return jsonify({'success': False, 'error': f'{resp.status_code} - {resp.text}'}), 500
+            return jsonify({'error': f'API error: {resp.status_code} - {resp.text}'}), 500
         pred = resp.json()
         get_url = pred['urls']['get']
         for _ in range(30):
             time.sleep(2)
-            result = requests.get(get_url, headers=headers, timeout=15).json()
+            result = requests.get(get_url, headers=headers).json()
+            if result['status'] == 'succeeded':
+                output = result.get('output')
+                image_url = output[0] if isinstance(output, list) else output
+                conn = get_db()
+                conn.execute('UPDATE order_items SET status = "generated", generated_image_url = ? WHERE id = ?', (image_url, item_id))
+                conn.commit()
+                conn.close()
+                return jsonify({'success': True, 'image_url': image_url})
+            if result['status'] == 'failed':
+                return jsonify({'error': result.get('error', 'Generation failed')}), 500
+        return jsonify({'error': 'Timeout'}), 500
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/admin/quick_generate_api', methods=['POST'])
+def quick_generate_api():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.json
+    prompt = data.get('prompt', '')
+    if not prompt:
+        return jsonify({'error': 'No prompt'}), 400
+    try:
+        headers = {"Authorization": f"Bearer {REPLICATE_API_KEY}", "Content-Type": "application/json"}
+        payload = {"input": {"prompt": prompt, "num_outputs": 1, "aspect_ratio": "1:1"}}
+        resp = requests.post(
+            "https://api.replicate.com/v1/models/black-forest-labs/flux-schnell/predictions",
+            json=payload, headers=headers, timeout=60
+        )
+        if resp.status_code not in (200, 201):
+            return jsonify({'error': f'Replicate API error: {resp.status_code} - {resp.text}'}), 500
+        pred = resp.json()
+        get_url = pred['urls']['get']
+        for _ in range(30):
+            time.sleep(2)
+            result = requests.get(get_url, headers=headers).json()
             if result.get('status') == 'succeeded':
                 output = result.get('output')
                 image_url = output[0] if isinstance(output, list) else output
                 return jsonify({'success': True, 'image_url': image_url})
-            if result.get('status') in ('failed', 'canceled'):
-                return jsonify({'success': False, 'error': result.get('error')}), 500
-        return jsonify({'success': False, 'error': 'Timeout'}), 504
+            if result.get('status') == 'failed':
+                return jsonify({'error': result.get('error', 'Failed')}), 500
+        return jsonify({'error': 'Timeout'}), 500
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'error': str(e)}), 500
 
 @app.route('/admin/generate_replicate_video', methods=['POST'])
-@require_auth
 def admin_generate_replicate_video():
-    data = request.get_json(silent=True) or {}
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.json
     prompt = data.get('prompt', '').strip()
-    overlay_text = data.get('overlay_text', '').strip()
-    audio_url = data.get('audio_url', '').strip()
+    model = data.get('model', 'wan')
     if not prompt:
-        return jsonify({'success': False, 'error': 'Prompt is required'}), 400
+        return jsonify({'error': 'Prompt is required'}), 400
 
-    headers = {
-        "Authorization": f"Bearer {REPLICATE_API_KEY}",
-        "Content-Type": "application/json"
-    }
-    payload = {
-        "input": {
-            "prompt": prompt,
-            "num_frames": 81,
-            "resolution": "720p",
-            "go_fast": True,
-            "aspect_ratio": "16:9",
-            "frames_per_second": 16
-        }
-    }
     try:
-        resp = requests.post(
-            "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions",
-            json=payload, headers=headers, timeout=30
-        )
+        headers = {"Authorization": f"Bearer {REPLICATE_API_KEY}", "Content-Type": "application/json"}
+
+        if model == 'veo':
+            endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
+            payload = {"input": {"prompt": prompt, "enhance_prompt": True, "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}}
+        elif model == 'kling':
+            endpoint = "https://api.replicate.com/v1/models/kwaivgi/kling-v2.1-master/predictions"
+            payload = {"input": {"prompt": prompt, "duration": 5, "aspect_ratio": "16:9"}}
+        elif model == 'hailuo':
+            endpoint = "https://api.replicate.com/v1/models/minimax/hailuo-02/predictions"
+            payload = {"input": {"prompt": prompt, "duration": 6, "resolution": "768p"}}
+        else:
+            endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions"
+            payload = {"input": {"prompt": prompt, "num_frames": 81, "resolution": "720p", "go_fast": True, "aspect_ratio": "16:9", "frames_per_second": 16}}
+
+        resp = requests.post(endpoint, json=payload, headers=headers, timeout=30)
         if resp.status_code not in (200, 201):
-            return jsonify({'success': False, 'error': f'{resp.status_code} - {resp.text}'}), 500
+            return jsonify({'error': f'Replicate API error: {resp.status_code} - {resp.text}'}), 500
+
         pred = resp.json()
         get_url = pred['urls']['get']
         video_url = None
         for _ in range(90):
             time.sleep(2)
-            result = requests.get(get_url, headers=headers, timeout=15).json()
-            if result.get('status') == 'succeeded':
+            result = requests.get(get_url, headers=headers).json()
+            status = result.get('status')
+            if status == 'succeeded':
                 output = result.get('output')
-                video_url = output if isinstance(output, str) else output[0] if output else None
+                if isinstance(output, str):
+                    video_url = output
+                elif isinstance(output, list) and output:
+                    video_url = output[0]
+                elif isinstance(output, dict):
+                    video_url = output.get('video_url') or output.get('url')
                 break
-            if result.get('status') == 'failed':
-                return jsonify({'success': False, 'error': result.get('error')}), 500
-        if not video_url:
-            return jsonify({'success': False, 'error': 'Timeout or no video'}), 500
+            if status == 'failed':
+                return jsonify({'error': f'Generation failed: {result.get("error")}'}), 500
 
-        # Simple version: return Replicate video directly (no local MoviePy processing)
+        if not video_url:
+            return jsonify({'error': 'Timeout - generation took too long'}), 500
+
         return jsonify({'success': True, 'video_url': video_url})
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/admin/mark_delivered', methods=['POST'])
+def admin_mark_delivered():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    order_id = request.form['order_id']
+    conn = get_db()
+    conn.execute('UPDATE orders SET status = "delivered" WHERE id = ?', (order_id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
+
+@app.route('/admin/logout')
+def admin_logout():
+    session.pop('admin', None)
+    return redirect(url_for('admin_login'))
+
+# ========== PUBLIC ROUTES ==========
+@app.route('/')
+def index():
+    return redirect(url_for('admin_login'))
+
+@app.route('/health')
+def health():
+    return jsonify({
+        'status': 'healthy',
+        'replicate_api_configured': bool(REPLICATE_API_KEY),
+        'admin_password_set': bool(os.environ.get("ADMIN_PASSWORD"))
+    })
 
 if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port)
+    app.run(host='0.0.0.0', port=8000)
