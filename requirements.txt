@@ -1,5 +1,5 @@
 Flask
-gunicorn
+Flask-Cors
 requests
-moviepy
-pillow
+stripe
+gunicorn
