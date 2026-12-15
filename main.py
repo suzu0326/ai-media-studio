@@ -10,7 +10,7 @@ app = Flask(__name__)
 # 1. BACK OFFICE LOGIN (Change these to your own secret login!)
 # ============================================================
 BACKOFFICE_USER = "juliet"
-BACKOFFICE_PASS = "ChangeThisToAStrongPassword123!"
+BACKOFFICE_PASS = "undercover"
 
 # ============================================================
 # 2. REPLICATE API KEY
