@@ -9,6 +9,9 @@ import stripe
 import secrets
 import random
 import os
+import uuid
+import base64
+from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 
@@ -19,6 +22,9 @@ ADMIN_PASSWORD_HASH = hashlib.sha256(os.environ.get("ADMIN_PASSWORD", "default")
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(16))
 
 CORS(app, supports_credentials=True)
+
+UPLOAD_FOLDER = os.path.join(os.getcwd(), "uploads")
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 # ========== DATABASE SETUP ==========
 def get_db():
@@ -400,6 +406,7 @@ ADMIN_BASE = """
     <a href="/admin/quick_generate" class="tab">✨ Quick Generate</a>
     <a href="/admin/video_replicate" class="tab">🎬 AI Video Generator</a>
     <a href="/admin/credits" class="tab">💰 Credits</a>
+    <a href="/admin/edit_image" class="tab">🖌️ Edit Image</a>
 </div>
     <div class="tab-content">
         {% block content %}{% endblock %}
@@ -677,6 +684,60 @@ REPLICATE_VIDEO_CONTENT = """
 </script>
 """
 
+EDIT_IMAGE_CONTENT = """
+<h2>🖌️ Edit Image</h2>
+<p style="color:#666;">Upload a photo and describe what you want changed (e.g., "remove background", "make it look like a painting", "add sunglasses").</p>
+<div style="margin-bottom:15px;">
+    <input type="file" id="editFile" accept="image/*" style="margin-bottom:10px;">
+    <br>
+    <textarea id="editPrompt" rows="3" placeholder="Describe your edit..." style="width:100%; padding:10px; border-radius:8px;"></textarea>
+    <br>
+    <button id="editBtn" class="btn-primary" style="padding:10px 20px; margin-top:10px;">🖌️ Edit Image</button>
+</div>
+<div id="editLoading" style="display:none; margin:20px 0;">Editing image... (15–40 seconds)</div>
+<div id="editResult" style="display:none; margin-top:20px; text-align:center;">
+    <img id="editedImage" style="max-width:100%; border-radius:12px;">
+    <div><a id="editDownloadLink" download><button class="btn-success">📥 Download Edited</button></a></div>
+</div>
+<script>
+document.getElementById('editBtn').onclick = async function() {
+    const fileInput = document.getElementById('editFile');
+    const prompt = document.getElementById('editPrompt').value.trim();
+    if (!fileInput.files.length) { alert('Choose an image first'); return; }
+    if (!prompt) { alert('Enter an edit prompt'); return; }
+
+    const formData = new FormData();
+    formData.append('image', fileInput.files[0]);
+    formData.append('prompt', prompt);
+
+    this.disabled = true;
+    document.getElementById('editLoading').style.display = 'block';
+    document.getElementById('editResult').style.display = 'none';
+
+    try {
+        const resp = await fetch('/admin/edit_image', {
+            method: 'POST',
+            body: formData,
+            credentials: 'include'
+        });
+        const data = await resp.json();
+        if (data.success) {
+            document.getElementById('editedImage').src = data.image_url;
+            document.getElementById('editDownloadLink').href = data.image_url;
+            document.getElementById('editResult').style.display = 'block';
+        } else {
+            alert('Error: ' + data.error);
+        }
+    } catch (err) {
+        alert('Request failed: ' + err.message);
+    } finally {
+        this.disabled = false;
+        document.getElementById('editLoading').style.display = 'none';
+    }
+};
+</script>
+"""
+
 # ========== ADMIN ROUTES ==========
 @app.route('/admin', methods=['GET', 'POST'])
 def admin_login():
@@ -726,6 +787,12 @@ def admin_video_replicate():
     if not session.get('admin'):
         return redirect(url_for('admin_login'))
     return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', REPLICATE_VIDEO_CONTENT))
+
+@app.route('/admin/edit_image')
+def admin_edit_image():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', EDIT_IMAGE_CONTENT))
 
 @app.route('/admin/expand_prompt', methods=['POST'])
 def expand_prompt():
@@ -867,6 +934,71 @@ def admin_generate_replicate_video():
             return jsonify({'error': 'Timeout - generation took too long'}), 500
 
         return jsonify({'success': True, 'video_url': video_url})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/admin/edit_image', methods=['POST'])
+def edit_image():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    if 'image' not in request.files:
+        return jsonify({'error': 'No image uploaded'}), 400
+
+    file = request.files['image']
+    prompt = request.form.get('prompt', '').strip()
+    if not prompt:
+        return jsonify({'error': 'Edit prompt required'}), 400
+    if file.filename == '':
+        return jsonify({'error': 'No file selected'}), 400
+
+    filename = secure_filename(f"{uuid.uuid4().hex}_{file.filename}")
+    filepath = os.path.join(UPLOAD_FOLDER, filename)
+    file.save(filepath)
+
+    try:
+        with open(filepath, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        mime = file.mimetype or "image/jpeg"
+        image_data_uri = f"data:{mime};base64,{b64}"
+
+        headers = {
+            "Authorization": f"Bearer {REPLICATE_API_KEY}",
+            "Content-Type": "application/json"
+        }
+
+        payload = {
+            "input": {
+                "prompt": prompt,
+                "input_image": image_data_uri,
+                "aspect_ratio": "match_input_image",
+                "output_format": "jpg"
+            }
+        }
+
+        resp = requests.post(
+            "https://api.replicate.com/v1/models/black-forest-labs/flux-kontext-pro/predictions",
+            json=payload, headers=headers, timeout=60
+        )
+        if resp.status_code not in (200, 201):
+            return jsonify({'error': f'Replicate error: {resp.status_code} - {resp.text}'}), 500
+
+        pred = resp.json()
+        get_url = pred['urls']['get']
+
+        for _ in range(45):
+            time.sleep(2)
+            result = requests.get(get_url, headers=headers).json()
+            status = result.get('status')
+            if status == 'succeeded':
+                output = result.get('output')
+                image_url = output[0] if isinstance(output, list) else output
+                return jsonify({'success': True, 'image_url': image_url})
+            if status == 'failed':
+                return jsonify({'error': f"Failed: {result.get('error')}"}), 500
+
+        return jsonify({'error': 'Timeout'}), 504
+
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
