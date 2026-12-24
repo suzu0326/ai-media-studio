@@ -81,7 +81,7 @@ def init_db():
 
 init_db()
 
-# ========== HELPER FUNCTIONS (unchanged) ==========
+# ========== HELPER FUNCTIONS ==========
 def generate_customer_id():
     while True:
         cid = f"INV-{random.randint(1000, 9999)}"
@@ -192,7 +192,7 @@ def add_credits(email, amount):
     else:
         add_guest_credits(email, amount)
 
-# ========== CUSTOMER ROUTES (unchanged) ==========
+# ========== CUSTOMER ROUTES ==========
 @app.route('/api/signup', methods=['POST'])
 def signup():
     data = request.json
@@ -343,16 +343,6 @@ def success():
 def cancel():
     return '<html><body style="text-align:center;padding:50px"><h2>Payment Cancelled</h2><p>No charges were made.</p><a href="/admin">Return to InventRender</a></body></html>'
 
-@app.route('/admin', methods=['GET', 'POST'])
-def admin_login():
-    if request.method == 'POST':
-        pwd = request.form['password']
-        if hashlib.sha256(pwd.encode()).hexdigest() == ADMIN_PASSWORD_HASH:
-            session['admin'] = True
-            return redirect(url_for('admin_dashboard'))
-        return "Wrong password", 401
-    return render_template_string(ADMIN_LOGIN_PAGE)
-    
 # ========== ADMIN TEMPLATES ==========
 ADMIN_LOGIN_PAGE = """
 <!DOCTYPE html>
@@ -493,9 +483,44 @@ ADMIN_BASE = """
 </html>
 """
 
-# (DASHBOARD_CONTENT, CREDITS_CONTENT, EDIT_IMAGE_CONTENT unchanged — copy from your original file)
+DASHBOARD_CONTENT = """
+<h2>📋 Orders</h2>
+{% for order in orders %}
+<div style="background:#f8f9fa; border-radius:12px; margin-bottom:30px; padding:15px;">
+    <h3>Order #{{ order[0] }} – {{ order[3] }} <span style="color:{{ 'orange' if order[4]=='pending' else 'blue' }}">({{ order[4] }})</span></h3>
+    <p><strong>Customer:</strong> {{ order[1] }}</p>
+    <p><strong>Created:</strong> {{ order[5] }}</p>
+    <h4>Images</h4>
+    <table border="1" cellpadding="8" style="width:100%; border-collapse:collapse;">
+        <thead>
+            <tr><th>#</th><th>Customer Idea</th><th>Expanded Prompt</th><th>Status</th><th>Image</th><th>Actions</th></tr>
+        </thead>
+        <tbody>
+        {% for item in order[6] %}
+        <tr>
+            <td>{{ loop.index }}</td>
+            <td>{{ item[1] }}</td>
+            <td><textarea id="prompt_{{ order[0] }}_{{ item[0] }}" rows="3" style="width:100%;">{{ item[2] or '' }}</textarea></td>
+            <td class="status-{{ item[3] }}">{{ item[3] }}</td>
+            <td>{% if item[4] %}<img src="{{ item[4] }}" class="image-thumb" onclick="showImage('{{ item[4] }}')">{% else %}No image{% endif %}</td>
+            <td>
+                <button class="btn-warning" onclick="expandPrompt({{ order[0] }}, {{ item[0] }}, '{{ item[1]|replace("'", "\\'") }}')">✨ Expand</button>
+                <button class="btn-primary" onclick="updatePrompt({{ order[0] }}, {{ item[0] }})">💾 Save</button>
+                <button class="btn-success" onclick="generateImage({{ order[0] }}, {{ item[0] }})">🎨 Generate</button>
+                {% if item[4] %}<a href="{{ item[4] }}" download><button>📥 Download</button></a>{% endif %}
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    <form method="post" action="/admin/mark_delivered">
+        <input type="hidden" name="order_id" value="{{ order[0] }}">
+        <button class="btn-primary" type="submit">✅ Mark Delivered</button>
+    </form>
+</div>
+{% endfor %}
+"""
 
-# ========== UPDATED QUICK GENERATE (4 images) ==========
 QUICK_GENERATE_CONTENT = """
 <h2>✨ Quick Generate – 4 images at once</h2>
 <div style="margin-bottom:15px;">
@@ -552,7 +577,25 @@ QUICK_GENERATE_CONTENT = """
 </script>
 """
 
-# ========== UPDATED VIDEO GENERATOR (4 videos) ==========
+CREDITS_CONTENT = """
+<h2>💰 Customer Credits</h2>
+<table border="1" cellpadding="8" style="width:100%; border-collapse:collapse;">
+    <thead>
+        <tr><th>Customer ID</th><th>Email</th><th>Credits</th><th>Created</th></tr>
+    </thead>
+    <tbody>
+    {% for cust in customers %}
+    <tr>
+        <td>{{ cust[0] }}</td>
+        <td>{{ cust[1] }}</td>
+        <td>{{ cust[2] }}</td>
+        <td>{{ cust[3] }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+</table>
+"""
+
 REPLICATE_VIDEO_CONTENT = """
 <h2>🎬 AI Video Generation – 4 videos at once</h2>
 <p style="color:#666;">Generate 4 videos from text using different AI models. If Google Veo rejects your prompt, try Wan or Kling.</p>
@@ -651,7 +694,171 @@ REPLICATE_VIDEO_CONTENT = """
 </script>
 """
 
-# ========== UPDATED ROUTES (4 outputs) ==========
+EDIT_IMAGE_CONTENT = """
+<h2>🖌️ Edit Image</h2>
+<p style="color:#666;">Upload a photo and describe what you want changed (e.g., "remove background", "make it look like a painting", "add sunglasses").</p>
+<div style="margin-bottom:15px;">
+    <input type="file" id="editFile" accept="image/*" style="margin-bottom:10px;">
+    <br>
+    <textarea id="editPrompt" rows="3" placeholder="Describe your edit..." style="width:100%; padding:10px; border-radius:8px;"></textarea>
+    <br>
+    <button id="editBtn" class="btn-primary" style="padding:10px 20px; margin-top:10px;">🖌️ Edit Image</button>
+</div>
+<div id="editLoading" style="display:none; margin:20px 0;">Editing image... (15–40 seconds)</div>
+<div id="editResult" style="display:none; margin-top:20px; text-align:center;">
+    <img id="editedImage" style="max-width:100%; border-radius:12px;">
+    <div><a id="editDownloadLink" download><button class="btn-success">📥 Download Edited</button></a></div>
+</div>
+<script>
+document.getElementById('editBtn').onclick = async function() {
+    const fileInput = document.getElementById('editFile');
+    const prompt = document.getElementById('editPrompt').value.trim();
+    if (!fileInput.files.length) { alert('Choose an image first'); return; }
+    if (!prompt) { alert('Enter an edit prompt'); return; }
+
+    const formData = new FormData();
+    formData.append('image', fileInput.files[0]);
+    formData.append('prompt', prompt);
+
+    this.disabled = true;
+    document.getElementById('editLoading').style.display = 'block';
+    document.getElementById('editResult').style.display = 'none';
+
+    try {
+        const resp = await fetch('/admin/edit_image', {
+            method: 'POST',
+            body: formData,
+            credentials: 'include'
+        });
+        const data = await resp.json();
+        if (data.success) {
+            document.getElementById('editedImage').src = data.image_url;
+            document.getElementById('editDownloadLink').href = data.image_url;
+            document.getElementById('editResult').style.display = 'block';
+        } else {
+            alert('Error: ' + data.error);
+        }
+    } catch (err) {
+        alert('Request failed: ' + err.message);
+    } finally {
+        this.disabled = false;
+        document.getElementById('editLoading').style.display = 'none';
+    }
+};
+</script>
+"""
+
+# ========== ADMIN ROUTES ==========
+@app.route('/admin', methods=['GET', 'POST'])
+def admin_login():
+    if request.method == 'POST':
+        pwd = request.form['password']
+        if hashlib.sha256(pwd.encode()).hexdigest() == ADMIN_PASSWORD_HASH:
+            session['admin'] = True
+            return redirect(url_for('admin_dashboard'))
+        return "Wrong password", 401
+    return render_template_string(ADMIN_LOGIN_PAGE)
+
+@app.route('/admin/dashboard')
+def admin_dashboard():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT id, customer_email, customer_ideas, product_name, status, created_at FROM orders ORDER BY created_at DESC')
+    orders_raw = c.fetchall()
+    orders = []
+    for order in orders_raw:
+        c.execute('SELECT id, customer_idea, expanded_prompt, status, generated_image_url FROM order_items WHERE order_id = ?', (order[0],))
+        items = c.fetchall()
+        orders.append((order[0], order[1], order[2], order[3], order[4], order[5], items))
+    conn.close()
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', DASHBOARD_CONTENT), orders=orders)
+
+@app.route('/admin/quick_generate')
+def quick_generate():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', QUICK_GENERATE_CONTENT))
+
+@app.route('/admin/credits')
+def admin_credits():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('''SELECT c.customer_id, c.email, cr.balance, c.created_at FROM customers c JOIN credits cr ON c.id = cr.customer_id ORDER BY c.created_at DESC''')
+    customers = c.fetchall()
+    conn.close()
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', CREDITS_CONTENT), customers=customers)
+
+@app.route('/admin/video_replicate')
+def admin_video_replicate():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', REPLICATE_VIDEO_CONTENT))
+
+@app.route('/admin/edit_image')
+def admin_edit_image():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', EDIT_IMAGE_CONTENT))
+
+@app.route('/admin/expand_prompt', methods=['POST'])
+def expand_prompt():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.json
+    customer_idea = data.get('customer_idea', '')
+    expanded = f'High quality, detailed, photorealistic image: {customer_idea}. Professional lighting, sharp focus, 4K resolution.'
+    return jsonify({'expanded_prompt': expanded})
+
+@app.route('/admin/update_prompt', methods=['POST'])
+def update_prompt():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.json
+    conn = get_db()
+    conn.execute('UPDATE order_items SET expanded_prompt = ? WHERE id = ?', (data.get('expanded_prompt', ''), data.get('item_id')))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+@app.route('/admin/generate_single', methods=['POST'])
+def generate_single():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.json
+    prompt = data.get('prompt', '')
+    item_id = data.get('item_id')
+    try:
+        headers = {"Authorization": f"Bearer {REPLICATE_API_KEY}", "Content-Type": "application/json"}
+        payload = {"input": {"prompt": prompt, "num_outputs": 1, "aspect_ratio": "1:1"}}
+        resp = requests.post(
+            "https://api.replicate.com/v1/models/black-forest-labs/flux-schnell/predictions",
+            json=payload, headers=headers, timeout=60
+        )
+        if resp.status_code not in (200, 201):
+            return jsonify({'error': f'API error: {resp.status_code} - {resp.text}'}), 500
+        pred = resp.json()
+        get_url = pred['urls']['get']
+        for _ in range(30):
+            time.sleep(2)
+            result = requests.get(get_url, headers=headers).json()
+            if result['status'] == 'succeeded':
+                output = result.get('output')
+                image_url = output[0] if isinstance(output, list) else output
+                conn = get_db()
+                conn.execute('UPDATE order_items SET status = "generated", generated_image_url = ? WHERE id = ?', (image_url, item_id))
+                conn.commit()
+                conn.close()
+                return jsonify({'success': True, 'image_url': image_url})
+            if result['status'] == 'failed':
+                return jsonify({'error': result.get('error', 'Generation failed')}), 500
+        return jsonify({'error': 'Timeout'}), 500
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
 @app.route('/admin/quick_generate_api', methods=['POST'])
 def quick_generate_api():
     if not session.get('admin'):
@@ -699,7 +906,6 @@ def admin_generate_replicate_video():
     try:
         headers = {"Authorization": f"Bearer {REPLICATE_API_KEY}", "Content-Type": "application/json"}
 
-        # Pick endpoint and payload
         if model == 'veo':
             endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
             base_payload = {"input": {"prompt": prompt, "enhance_prompt": True, "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}}
@@ -713,7 +919,6 @@ def admin_generate_replicate_video():
             endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions"
             base_payload = {"input": {"prompt": prompt, "num_frames": 81, "resolution": "720p", "go_fast": True, "aspect_ratio": "16:9", "frames_per_second": 16}}
 
-        # Try num_outputs=4 first; if API rejects, fall back to 4 parallel calls
         video_urls = []
         try:
             payload = json.loads(json.dumps(base_payload))
@@ -740,7 +945,6 @@ def admin_generate_replicate_video():
             if not video_urls:
                 raise Exception("No outputs")
         except Exception:
-            # Fallback: fire 4 separate requests
             video_urls = []
             pred_urls = []
             for i in range(4):
@@ -750,7 +954,6 @@ def admin_generate_replicate_video():
                 pred = resp.json()
                 pred_urls.append(pred['urls']['get'])
 
-            # Poll all 4 in parallel-ish
             for get_url in pred_urls:
                 for _ in range(90):
                     time.sleep(2)
@@ -765,7 +968,6 @@ def admin_generate_replicate_video():
                             video_urls.append(output.get('video_url') or output.get('url'))
                         break
                     if result.get('status') == 'failed':
-                        # skip this one, continue others
                         break
 
         if not video_urls:
@@ -774,27 +976,99 @@ def admin_generate_replicate_video():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-# (All other routes unchanged — copy from your original file: /admin/dashboard, /admin/quick_generate, /admin/credits, /admin/video_replicate, /admin/edit_image, /admin/expand_prompt, /admin/update_prompt, /admin/generate_single, /admin/mark_delivered, /admin/logout, /, /health)
+@app.route('/admin/edit_image', methods=['POST'])
+def edit_image():
+    if not session.get('admin'):
+        return jsonify({'error': 'Unauthorized'}), 401
 
-@app.route('/admin/quick_generate')
-def quick_generate():
+    if 'image' not in request.files:
+        return jsonify({'error': 'No image uploaded'}), 400
+
+    file = request.files['image']
+    prompt = request.form.get('prompt', '').strip()
+    if not prompt:
+        return jsonify({'error': 'Edit prompt required'}), 400
+    if file.filename == '':
+        return jsonify({'error': 'No file selected'}), 400
+
+    filename = secure_filename(f"{uuid.uuid4().hex}_{file.filename}")
+    filepath = os.path.join(UPLOAD_FOLDER, filename)
+    file.save(filepath)
+
+    try:
+        with open(filepath, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        mime = file.mimetype or "image/jpeg"
+        image_data_uri = f"data:{mime};base64,{b64}"
+
+        headers = {
+            "Authorization": f"Bearer {REPLICATE_API_KEY}",
+            "Content-Type": "application/json"
+        }
+
+        payload = {
+            "input": {
+                "prompt": prompt,
+                "input_image": image_data_uri,
+                "aspect_ratio": "match_input_image",
+                "output_format": "jpg"
+            }
+        }
+
+        resp = requests.post(
+            "https://api.replicate.com/v1/models/black-forest-labs/flux-kontext-pro/predictions",
+            json=payload, headers=headers, timeout=60
+        )
+        if resp.status_code not in (200, 201):
+            return jsonify({'error': f'Replicate error: {resp.status_code} - {resp.text}'}), 500
+
+        pred = resp.json()
+        get_url = pred['urls']['get']
+
+        for _ in range(45):
+            time.sleep(2)
+            result = requests.get(get_url, headers=headers).json()
+            status = result.get('status')
+            if status == 'succeeded':
+                output = result.get('output')
+                image_url = output[0] if isinstance(output, list) else output
+                return jsonify({'success': True, 'image_url': image_url})
+            if status == 'failed':
+                return jsonify({'error': f"Failed: {result.get('error')}"}), 500
+
+        return jsonify({'error': 'Timeout'}), 504
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/admin/mark_delivered', methods=['POST'])
+def admin_mark_delivered():
     if not session.get('admin'):
         return redirect(url_for('admin_login'))
-    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', QUICK_GENERATE_CONTENT))
+    order_id = request.form['order_id']
+    conn = get_db()
+    conn.execute('UPDATE orders SET status = "delivered" WHERE id = ?', (order_id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
 
-@app.route('/admin/edit_image')
-def admin_edit_image():
-    if not session.get('admin'):
-        return redirect(url_for('admin_login'))
-    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', EDIT_IMAGE_CONTENT))
+@app.route('/admin/logout')
+def admin_logout():
+    session.pop('admin', None)
+    return redirect(url_for('admin_login'))
 
-@app.route('/admin/video_replicate')
-def admin_video_replicate():
-    if not session.get('admin'):
-        return redirect(url_for('admin_login'))
-    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', REPLICATE_VIDEO_CONTENT))
+# ========== PUBLIC ROUTES ==========
+@app.route('/')
+def index():
+    return redirect(url_for('admin_login'))
 
-# (keep the rest of your original routes exactly as they were)
+@app.route('/health')
+def health():
+    return jsonify({
+        'status': 'healthy',
+        'replicate_api_configured': bool(REPLICATE_API_KEY),
+        'admin_password_set': bool(os.environ.get("ADMIN_PASSWORD"))
+    })
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=8000)
