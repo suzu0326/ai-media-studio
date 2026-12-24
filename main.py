@@ -343,6 +343,16 @@ def success():
 def cancel():
     return '<html><body style="text-align:center;padding:50px"><h2>Payment Cancelled</h2><p>No charges were made.</p><a href="/admin">Return to InventRender</a></body></html>'
 
+@app.route('/admin', methods=['GET', 'POST'])
+def admin_login():
+    if request.method == 'POST':
+        pwd = request.form['password']
+        if hashlib.sha256(pwd.encode()).hexdigest() == ADMIN_PASSWORD_HASH:
+            session['admin'] = True
+            return redirect(url_for('admin_dashboard'))
+        return "Wrong password", 401
+    return render_template_string(ADMIN_LOGIN_PAGE)
+    
 # ========== ADMIN TEMPLATES ==========
 ADMIN_LOGIN_PAGE = """
 <!DOCTYPE html>
