@@ -776,6 +776,18 @@ def admin_generate_replicate_video():
 
 # (All other routes unchanged — copy from your original file: /admin/dashboard, /admin/quick_generate, /admin/credits, /admin/video_replicate, /admin/edit_image, /admin/expand_prompt, /admin/update_prompt, /admin/generate_single, /admin/mark_delivered, /admin/logout, /, /health)
 
+@app.route('/admin/quick_generate')
+def quick_generate():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', QUICK_GENERATE_CONTENT))
+
+@app.route('/admin/edit_image')
+def admin_edit_image():
+    if not session.get('admin'):
+        return redirect(url_for('admin_login'))
+    return render_template_string(ADMIN_BASE.replace('{% block content %}{% endblock %}', EDIT_IMAGE_CONTENT))
+
 @app.route('/admin/video_replicate')
 def admin_video_replicate():
     if not session.get('admin'):
