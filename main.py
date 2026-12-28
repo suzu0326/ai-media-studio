@@ -11,6 +11,7 @@ from flask_cors import CORS
 import stripe
 
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50 MB max upload
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(16))
 CORS(app, supports_credentials=True)
 
@@ -532,6 +533,24 @@ CREDITS_CONTENT = """
 
 REPLICATE_VIDEO_CONTENT = """
 <h2>🎬 AI Video Generation – 4 videos at once</h2>
+<style>
+.drop-zone {
+  border: 2px dashed #667eea; border-radius: 12px; padding: 20px;
+  text-align: center; color: #555; background: #f8f9ff;
+  cursor: pointer; transition: all 0.2s; margin-bottom: 12px;
+}
+.drop-zone.dragover { background: #eef2ff; border-color: #4f46e5; transform: scale(1.01); }
+.preview-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 8px; margin: 10px 0; }
+.preview-item { position: relative; aspect-ratio: 1/1; border-radius: 8px; overflow: hidden; border: 1px solid #ddd; cursor: grab; }
+.preview-item img { width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+.preview-item .remove-btn {
+  position: absolute; top: 4px; right: 4px; width: 22px; height: 22px;
+  border-radius: 50%; background: rgba(0,0,0,0.7); color: #fff;
+  border: none; cursor: pointer; font-size: 14px; line-height: 1;
+}
+.summary-bar { font-size: 0.85rem; color: #4f46e5; margin: 6px 0; }
+</style>
+
 <div style="margin-bottom:15px;">
     <label>Select AI Model:</label>
     <select id="modelSelect" style="width:100%;padding:10px;border-radius:8px;margin-bottom:15px;">
@@ -540,64 +559,194 @@ REPLICATE_VIDEO_CONTENT = """
         <option value="kling">Kling 2.1</option>
         <option value="hailuo">Hailuo 02</option>
     </select>
+
+    <label><strong>Upload Source Images (optional – for Image-to-Video):</strong></label>
+    <div id="dropZone" class="drop-zone" tabindex="0">
+        <strong>Drag & drop images here</strong> or <span style="color:#667eea;text-decoration:underline;">browse</span>
+        <br><small>Max 5 images • JPG/PNG/WebP/HEIC • auto-compressed to ≤1600px</small>
+        <input type="file" id="sourceImages" accept="image/*,.heic,.heif" multiple hidden>
+    </div>
+    <div id="summaryBar" class="summary-bar" style="display:none;"></div>
+    <div id="previewGrid" class="preview-grid"></div>
+
     <label>Prompt:</label>
-    <input type="text" id="videoPrompt" placeholder="Describe the video..." style="width:100%;padding:10px;border-radius:8px;margin-bottom:10px;">
+    <textarea id="videoPrompt" rows="3" placeholder="Describe the video or motion..." style="width:100%;padding:10px;border-radius:8px;margin-bottom:10px;">Slow cinematic push-in. The young pregnant woman sits by the window holding the handwritten letter, gazing out at the 1980s housing project at sunset. She breathes softly, her eyes glistening with quiet hope and longing.</textarea>
     <br>
     <button id="generateVideoBtn" class="btn-primary" style="padding:10px 20px;">Generate 4 Videos</button>
 </div>
+
 <div id="videoLoading" style="display:none;margin:20px 0;background:#e9ecef;padding:15px;border-radius:8px;">
-    Generating 4 videos... This takes 2-5 minutes. Please do not close the page.
+    <span id="loadingMsg">Generating 4 videos... This takes 2-5 minutes. Please do not close the page.</span>
+    <div style="height:8px;background:#fff;border-radius:99px;overflow:hidden;margin-top:8px;">
+        <div id="progressFill" style="height:100%;width:0%;background:#667eea;transition:width 0.3s;"></div>
+    </div>
 </div>
+
 <div id="videoResult" style="display:none;margin-top:20px;">
     <h3>Generated Videos (compare 4)</h3>
     <div id="videoGrid" class="grid-4"></div>
     <button id="clearVideoBtn" class="btn-warning">Clear</button>
 </div>
+
 <script>
-    document.getElementById('generateVideoBtn').onclick = async function() {
-        var prompt = document.getElementById('videoPrompt').value.trim();
-        var model = document.getElementById('modelSelect').value;
-        if (!prompt) { alert('Please enter a prompt'); return; }
-        this.disabled = true;
-        document.getElementById('videoLoading').style.display = 'block';
-        document.getElementById('videoResult').style.display = 'none';
-        try {
-            const response = await fetch('/admin/generate_replicate_video', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                credentials: 'include',
-                body: JSON.stringify({ prompt: prompt, model: model })
-            });
-            const data = await response.json();
-            if (data.success && data.video_urls) {
-                const grid = document.getElementById('videoGrid');
-                grid.innerHTML = '';
-                data.video_urls.forEach(url => {
-                    const video = document.createElement('video');
-                    video.src = url;
-                    video.controls = true;
-                    video.autoplay = true;
-                    video.loop = true;
-                    video.style.width = '100%';
-                    video.style.borderRadius = '8px';
-                    grid.appendChild(video);
-                });
-                document.getElementById('videoResult').style.display = 'block';
-            } else {
-                alert('Error: ' + (data.error || 'No videos returned'));
-            }
-        } catch (err) {
-            alert('Request failed: ' + err.message);
-        } finally {
-            this.disabled = false;
-            document.getElementById('videoLoading').style.display = 'none';
+const MAX_IMAGES = 5, MAX_DIMENSION = 1600, JPEG_QUALITY = 0.82;
+let uploadedFiles = [];
+const dropZone = document.getElementById('dropZone');
+const fileInput = document.getElementById('sourceImages');
+const previewGrid = document.getElementById('previewGrid');
+const summaryBar = document.getElementById('summaryBar');
+
+function compressImage(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const reader = new FileReader();
+    reader.onload = () => {
+      img.onload = () => {
+        let { width, height } = img;
+        if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
+          const ratio = Math.min(MAX_DIMENSION / width, MAX_DIMENSION / height);
+          width = Math.round(width * ratio);
+          height = Math.round(height * ratio);
         }
+        const canvas = document.createElement('canvas');
+        canvas.width = width; canvas.height = height;
+        canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+        const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+        resolve({ dataUrl: canvas.toDataURL(mime, JPEG_QUALITY), mime });
+      };
+      img.onerror = reject;
+      img.src = reader.result;
     };
-    document.getElementById('clearVideoBtn').onclick = function() {
-        document.getElementById('videoPrompt').value = '';
-        document.getElementById('videoResult').style.display = 'none';
-        document.getElementById('videoGrid').innerHTML = '';
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addFiles(fileList) {
+  const incoming = Array.from(fileList).filter(f => f.type.startsWith('image/') || /\\.(heic|heif)$/i.test(f.name));
+  const slotsLeft = MAX_IMAGES - uploadedFiles.length;
+  if (slotsLeft <= 0) { alert('Maximum 5 images'); return; }
+  for (const file of incoming.slice(0, slotsLeft)) {
+    try {
+      const { dataUrl, mime } = await compressImage(file);
+      uploadedFiles.push({
+        name: file.name,
+        originalSize: file.size,
+        compressedSize: Math.round(dataUrl.length * 0.75),
+        compressedDataUrl: dataUrl,
+        mime
+      });
+    } catch(e) { console.error('Compress failed', e); }
+  }
+  renderPreviews();
+}
+
+function renderPreviews() {
+  previewGrid.innerHTML = '';
+  uploadedFiles.forEach((item, idx) => {
+    const div = document.createElement('div');
+    div.className = 'preview-item';
+    div.innerHTML = `
+      <img src="${item.compressedDataUrl}">
+      <button class="remove-btn" data-idx="${idx}">&times;</button>
+    `;
+    previewGrid.appendChild(div);
+  });
+  previewGrid.querySelectorAll('.remove-btn').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      uploadedFiles.splice(Number(btn.dataset.idx), 1);
+      renderPreviews();
     };
+  });
+  if (uploadedFiles.length) {
+    const totalOrig = uploadedFiles.reduce((s,f) => s + f.originalSize, 0);
+    const totalComp = uploadedFiles.reduce((s,f) => s + f.compressedSize, 0);
+    const pct = totalOrig ? Math.round(((totalOrig - totalComp) / totalOrig) * 100) : 0;
+    summaryBar.style.display = 'block';
+    summaryBar.textContent = `${uploadedFiles.length} image(s) ready • saved ${pct}% size`;
+  } else {
+    summaryBar.style.display = 'none';
+  }
+}
+
+['dragenter','dragover'].forEach(evt => dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.add('dragover'); }));
+['dragleave','drop'].forEach(evt => dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.remove('dragover'); }));
+dropZone.addEventListener('drop', e => { if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
+dropZone.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', e => { addFiles(e.target.files); fileInput.value = ''; });
+
+async function fetchWithRetry(url, options, maxRetries = 2) {
+  for (let i = 0; i <= maxRetries; i++) {
+    try {
+      const r = await fetch(url, options);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r;
+    } catch(err) {
+      if (i === maxRetries) throw err;
+      await new Promise(res => setTimeout(res, 1000 * Math.pow(2, i)));
+    }
+  }
+}
+
+document.getElementById('generateVideoBtn').onclick = async function() {
+  var prompt = document.getElementById('videoPrompt').value.trim();
+  var model = document.getElementById('modelSelect').value;
+  if (!prompt) { alert('Please enter a prompt'); return; }
+
+  this.disabled = true;
+  document.getElementById('videoLoading').style.display = 'block';
+  document.getElementById('videoResult').style.display = 'none';
+  document.getElementById('progressFill').style.width = '10%';
+  document.getElementById('loadingMsg').textContent = uploadedFiles.length
+    ? 'Uploading images & generating 4 videos... (2-5 min)'
+    : 'Generating 4 videos... (2-5 min)';
+
+  try {
+    const response = await fetchWithRetry('/admin/generate_replicate_video', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      credentials: 'include',
+      body: JSON.stringify({
+        prompt: prompt,
+        model: model,
+        source_images: uploadedFiles.map(f => ({
+          name: f.name,
+          data: f.compressedDataUrl,
+          mime: f.mime
+        }))
+      })
+    });
+    const data = await response.json();
+    document.getElementById('progressFill').style.width = '100%';
+
+    if (data.success && data.video_urls) {
+      const grid = document.getElementById('videoGrid');
+      grid.innerHTML = '';
+      data.video_urls.forEach(url => {
+        const video = document.createElement('video');
+        video.src = url; video.controls = true; video.autoplay = true; video.loop = true;
+        video.style.width = '100%'; video.style.borderRadius = '8px';
+        grid.appendChild(video);
+      });
+      document.getElementById('videoResult').style.display = 'block';
+    } else {
+      alert('Error: ' + (data.error || 'No videos returned'));
+    }
+  } catch (err) {
+    alert('Request failed: ' + err.message);
+  } finally {
+    this.disabled = false;
+    document.getElementById('videoLoading').style.display = 'none';
+  }
+};
+
+document.getElementById('clearVideoBtn').onclick = function() {
+  document.getElementById('videoPrompt').value = '';
+  document.getElementById('videoResult').style.display = 'none';
+  document.getElementById('videoGrid').innerHTML = '';
+  uploadedFiles = []; renderPreviews();
+};
 </script>
 """
 
@@ -734,27 +883,88 @@ def quick_generate_api():
 def admin_generate_replicate_video():
     if not session.get('admin'):
         return jsonify({'error': 'Unauthorized'}), 401
-    data = request.json
+
+    data = request.json or {}
     prompt = data.get('prompt', '').strip()
     model = data.get('model', 'wan')
+    source_images = data.get('source_images', [])  # list of {name, data (dataURL), mime}
+
     if not prompt:
         return jsonify({'error': 'Prompt is required'}), 400
+
+    # Convert base64 dataURLs to raw bytes or data URIs Replicate accepts
+    image_data_uris = [img['data'] for img in source_images if img.get('data')]
+    has_images = len(image_data_uris) > 0
+
     try:
         headers = {"Authorization": f"Bearer {REPLICATE_API_KEY}", "Content-Type": "application/json"}
-        if model == 'veo':
-            endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
-            base_payload = {"input": {"prompt": prompt, "enhance_prompt": True, "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}}
-        elif model == 'kling':
-            endpoint = "https://api.replicate.com/v1/models/kwaivgi/kling-v2.1-master/predictions"
-            base_payload = {"input": {"prompt": prompt, "duration": 5, "aspect_ratio": "16:9"}}
-        elif model == 'hailuo':
-            endpoint = "https://api.replicate.com/v1/models/minimax/hailuo-02/predictions"
-            base_payload = {"input": {"prompt": prompt, "duration": 6, "resolution": "768p"}}
+
+        # ==========================================================
+        # IMAGE-TO-VIDEO (I2V) when images are uploaded
+        # ==========================================================
+        if has_images:
+            first_image = image_data_uris[0]  # primary keyframe
+            if model == 'veo':
+                # Veo 3 Fast supports image-to-video via image input
+                endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
+                base_payload = {"input": {
+                    "prompt": prompt,
+                    "image": first_image,
+                    "enhance_prompt": True,
+                    "duration": 8,
+                    "resolution": "720p",
+                    "aspect_ratio": "16:9"
+                }}
+            elif model == 'kling':
+                # Kling 2.1 image-to-video
+                endpoint = "https://api.replicate.com/v1/models/kwaivgi/kling-v2.1-master/predictions"
+                base_payload = {"input": {
+                    "prompt": prompt,
+                    "start_image": first_image,
+                    "duration": 5,
+                    "aspect_ratio": "16:9"
+                }}
+            elif model == 'hailuo':
+                # Minimax Hailuo 02 image-to-video
+                endpoint = "https://api.replicate.com/v1/models/minimax/hailuo-02/predictions"
+                base_payload = {"input": {
+                    "prompt": prompt,
+                    "first_frame_image": first_image,
+                    "duration": 6,
+                    "resolution": "768p"
+                }}
+            else:
+                # Wan 2.2 Image-to-Video
+                endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-i2v-fast/predictions"
+                base_payload = {"input": {
+                    "prompt": prompt,
+                    "image": first_image,
+                    "num_frames": 81,
+                    "resolution": "720p",
+                    "go_fast": True,
+                    "aspect_ratio": "16:9",
+                    "frames_per_second": 16
+                }}
+        # ==========================================================
+        # TEXT-TO-VIDEO (T2V) when no images uploaded
+        # ==========================================================
         else:
-            endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions"
-            base_payload = {"input": {"prompt": prompt, "num_frames": 81, "resolution": "720p", "go_fast": True, "aspect_ratio": "16:9", "frames_per_second": 16}}
+            if model == 'veo':
+                endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
+                base_payload = {"input": {"prompt": prompt, "enhance_prompt": True, "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}}
+            elif model == 'kling':
+                endpoint = "https://api.replicate.com/v1/models/kwaivgi/kling-v2.1-master/predictions"
+                base_payload = {"input": {"prompt": prompt, "duration": 5, "aspect_ratio": "16:9"}}
+            elif model == 'hailuo':
+                endpoint = "https://api.replicate.com/v1/models/minimax/hailuo-02/predictions"
+                base_payload = {"input": {"prompt": prompt, "duration": 6, "resolution": "768p"}}
+            else:
+                endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions"
+                base_payload = {"input": {"prompt": prompt, "num_frames": 81, "resolution": "720p", "go_fast": True, "aspect_ratio": "16:9", "frames_per_second": 16}}
 
         video_urls = []
+
+        # Try batching 4 in one prediction first
         try:
             payload = json.loads(json.dumps(base_payload))
             payload["input"]["num_outputs"] = 4
@@ -780,6 +990,7 @@ def admin_generate_replicate_video():
             if not video_urls:
                 raise Exception("No outputs")
         except Exception:
+            # Fallback: fire 4 individual predictions in parallel
             video_urls = []
             pred_urls = []
             for _ in range(4):
@@ -803,9 +1014,12 @@ def admin_generate_replicate_video():
                         break
                     if result.get('status') == 'failed':
                         break
+
         if not video_urls:
             return jsonify({'error': 'Timeout or generation failed'}), 500
+
         return jsonify({'success': True, 'video_urls': video_urls})
+
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
