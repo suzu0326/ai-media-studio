@@ -3,7 +3,7 @@ services:
     name: ai-media-studio
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn main:app --timeout 300 --graceful-timeout 60
+   startCommand: gunicorn main:app --timeout 300 --graceful-timeout 30
     envVars:
       - key: REPLICATE_API_KEY
         sync: false
