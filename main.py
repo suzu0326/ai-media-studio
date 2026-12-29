@@ -901,18 +901,116 @@ def admin_generate_replicate_video():
 
     data = request.json or {}
     prompt = data.get('prompt', '').strip()
-model = data.get('model', 'wan')
-count = int(data.get('count', 1))   # <-- new line
-if not prompt:
-    return jsonify({'error': 'Prompt is required'}), 400
+    model = data.get('model', 'wan')
+    count = int(data.get('count', 1))
+    source_images = data.get('source_images', [])
 
-# Convert base64 dataURLs to raw bytes or data URIs Replicate accepts
+    if not prompt:
+        return jsonify({'error': 'Prompt is required'}), 400
+
     image_data_uris = [img['data'] for img in source_images if img.get('data')]
     has_images = len(image_data_uris) > 0
 
     try:
         headers = {"Authorization": f"Bearer {REPLICATE_API_KEY}", "Content-Type": "application/json"}
 
+        if has_images:
+            first_image = image_data_uris[0]
+            if model == 'veo':
+                endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
+                base_payload = {"input": {"prompt": prompt, "image": first_image, "enhance_prompt": True, "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}}
+            elif model == 'kling':
+                endpoint = "https://api.replicate.com/v1/models/kwaivgi/kling-v2.1-master/predictions"
+                base_payload = {"input": {"prompt": prompt, "start_image": first_image, "duration": 5, "aspect_ratio": "16:9"}}
+            elif model == 'hailuo':
+                endpoint = "https://api.replicate.com/v1/models/minimax/hailuo-02/predictions"
+                base_payload = {"input": {"prompt": prompt, "first_frame_image": first_image, "duration": 6, "resolution": "768p"}}
+            else:
+                endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-i2v-fast/predictions"
+                base_payload = {"input": {"prompt": prompt, "image": first_image, "num_frames": 81, "resolution": "720p", "go_fast": True, "aspect_ratio": "16:9", "frames_per_second": 16}}
+        else:
+            if model == 'veo':
+                endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
+                base_payload = {"input": {"prompt": prompt, "enhance_prompt": True, "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}}
+            elif model == 'kling':
+                endpoint = "https://api.replicate.com/v1/models/kwaivgi/kling-v2.1-master/predictions"
+                base_payload = {"input": {"prompt": prompt, "duration": 5, "aspect_ratio": "16:9"}}
+            elif model == 'hailuo':
+                endpoint = "https://api.replicate.com/v1/models/minimax/hailuo-02/predictions"
+                base_payload = {"input": {"prompt": prompt, "duration": 6, "resolution": "768p"}}
+            else:
+                endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions"
+                base_payload = {"input": {"prompt": prompt, "num_frames": 81, "resolution": "720p", "go_fast": True, "aspect_ratio": "16:9", "frames_per_second": 16}}
+
+        video_urls = []
+
+        try:
+            payload = json.loads(json.dumps(base_payload))
+            payload["input"]["num_outputs"] = count
+            resp = requests.post(endpoint, json=payload, headers=headers, timeout=30)
+            if resp.status_code not in (200, 201):
+                raise Exception("num_outputs not supported")
+            pred = resp.json()
+            get_url = pred['urls']['get']
+            for _ in range(90):
+                time.sleep(2)
+                result = requests.get(get_url, headers=headers).json()
+                if result.get('status') == 'succeeded':
+                    output = result.get('output')
+                    if isinstance(output, list):
+                        video_urls = [o if isinstance(o, str) else o.get('video_url') or o.get('url') for o in output]
+                    elif isinstance(output, str):
+                        video_urls = [output]
+                    elif isinstance(output, dict):
+                        video_urls = [output.get('video_url') or output.get('url')]
+                    break
+                if result.get('status') == 'failed':
+                    raise Exception(result.get('error', 'Failed'))
+            if not video_urls:
+                raise Exception("No outputs")
+        except Exception:
+            video_urls = []
+            pred_urls = []
+            for _ in range(count):
+                resp = requests.post(endpoint, json=base_payload, headers=headers, timeout=30)
+                if resp.status_code not in (200, 201):
+                    return jsonify({'error': f'Replicate API error: {resp.status_code} - {resp.text}'}), 500
+                pred = resp.json()
+                pred_urls.append(pred['urls']['get'])
+            for get_url in pred_urls:
+                for _ in range(90):
+                    time.sleep(2)
+                    result = requests.get(get_url, headers=headers).json()
+                    if result.get('status') == 'succeeded':
+                        output = result.get('output')
+                        if isinstance(output, str):
+                            video_urls.append(output)
+                        elif isinstance(output, list) and output:
+                            video_urls.append(output[0])
+                        elif isinstance(output, dict):
+                            video_urls.append(output.get('video_url') or output.get('url'))
+                        break
+                    if result.get('status') == 'failed':
+                        break
+
+        if not video_urls:
+            return jsonify({'error': 'Timeout or generation failed'}), 500
+        return jsonify({'success': True, 'video_urls': video_urls})
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+   body: JSON.stringify({
+  prompt: prompt,
+  model: model,
+  count: parseInt(document.getElementById('countSelect').value),
+  source_images: uploadedFiles.map(f => ({
+    name: f.name,
+    data: f.compressedDataUrl,
+    mime: f.mime
+  }))
+})
+   
         # ==========================================================
         # IMAGE-TO-VIDEO (I2V) when images are uploaded
         # ==========================================================
