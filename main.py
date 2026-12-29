@@ -11,7 +11,7 @@ from flask_cors import CORS
 import stripe
 
 app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50 MB max upload
+app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(16))
 CORS(app, supports_credentials=True)
 
@@ -516,7 +516,6 @@ QUICK_GENERATE_CONTENT = """
         document.getElementById('quickPrompt').value = '';
         document.getElementById('quickResult').style.display = 'none';
     };
-    body: JSON.stringify({ prompt: prompt, model: model, count: parseInt(document.getElementById('countSelect').value) })
 </script>
 """
 
@@ -533,7 +532,7 @@ CREDITS_CONTENT = """
 """
 
 REPLICATE_VIDEO_CONTENT = """
-<h2>🎬 AI Video Generation – 4 videos at once</h2>
+<h2>🎬 AI Video Generation</h2>
 <style>
 .drop-zone {
   border: 2px dashed #667eea; border-radius: 12px; padding: 20px;
@@ -567,14 +566,6 @@ REPLICATE_VIDEO_CONTENT = """
 </select>
 
 <div style="margin-bottom:15px;">
-    <label>Select AI Model:</label>
-    <select id="modelSelect" style="width:100%;padding:10px;border-radius:8px;margin-bottom:15px;">
-        <option value="wan">Wan 2.2 (Recommended)</option>
-        <option value="veo">Google Veo 3 (Strict filtering)</option>
-        <option value="kling">Kling 2.1</option>
-        <option value="hailuo">Hailuo 02</option>
-    </select>
-
     <label><strong>Upload Source Images (optional – for Image-to-Video):</strong></label>
     <div id="dropZone" class="drop-zone" tabindex="0">
         <strong>Drag & drop images here</strong> or <span style="color:#667eea;text-decoration:underline;">browse</span>
@@ -587,18 +578,18 @@ REPLICATE_VIDEO_CONTENT = """
     <label>Prompt:</label>
     <textarea id="videoPrompt" rows="3" placeholder="Describe the video or motion..." style="width:100%;padding:10px;border-radius:8px;margin-bottom:10px;">Slow cinematic push-in. The young pregnant woman sits by the window holding the handwritten letter, gazing out at the 1980s housing project at sunset. She breathes softly, her eyes glistening with quiet hope and longing.</textarea>
     <br>
-    <button id="generateVideoBtn" class="btn-primary" style="padding:10px 20px;">Generate 4 Videos</button>
+    <button id="generateVideoBtn" class="btn-primary" style="padding:10px 20px;">Generate Video</button>
 </div>
 
 <div id="videoLoading" style="display:none;margin:20px 0;background:#e9ecef;padding:15px;border-radius:8px;">
-    <span id="loadingMsg">Generating 4 videos... This takes 2-5 minutes. Please do not close the page.</span>
+    <span id="loadingMsg">Generating video... This takes 1-5 minutes. Please do not close the page.</span>
     <div style="height:8px;background:#fff;border-radius:99px;overflow:hidden;margin-top:8px;">
         <div id="progressFill" style="height:100%;width:0%;background:#667eea;transition:width 0.3s;"></div>
     </div>
 </div>
 
 <div id="videoResult" style="display:none;margin-top:20px;">
-    <h3>Generated Videos (compare 4)</h3>
+    <h3>Generated Videos</h3>
     <div id="videoGrid" class="grid-4"></div>
     <button id="clearVideoBtn" class="btn-warning">Clear</button>
 </div>
@@ -707,6 +698,7 @@ async function fetchWithRetry(url, options, maxRetries = 2) {
 document.getElementById('generateVideoBtn').onclick = async function() {
   var prompt = document.getElementById('videoPrompt').value.trim();
   var model = document.getElementById('modelSelect').value;
+  var count = parseInt(document.getElementById('countSelect').value);
   if (!prompt) { alert('Please enter a prompt'); return; }
 
   this.disabled = true;
@@ -714,8 +706,8 @@ document.getElementById('generateVideoBtn').onclick = async function() {
   document.getElementById('videoResult').style.display = 'none';
   document.getElementById('progressFill').style.width = '10%';
   document.getElementById('loadingMsg').textContent = uploadedFiles.length
-    ? 'Uploading images & generating 4 videos... (2-5 min)'
-    : 'Generating 4 videos... (2-5 min)';
+    ? `Uploading images & generating ${count} video(s)... (2-5 min)`
+    : `Generating ${count} video(s)... (2-5 min)`;
 
   try {
     const response = await fetchWithRetry('/admin/generate_replicate_video', {
@@ -725,6 +717,7 @@ document.getElementById('generateVideoBtn').onclick = async function() {
       body: JSON.stringify({
         prompt: prompt,
         model: model,
+        count: count,
         source_images: uploadedFiles.map(f => ({
           name: f.name,
           data: f.compressedDataUrl,
@@ -995,141 +988,6 @@ def admin_generate_replicate_video():
 
         if not video_urls:
             return jsonify({'error': 'Timeout or generation failed'}), 500
-        return jsonify({'success': True, 'video_urls': video_urls})
-
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
-
-   body: JSON.stringify({
-  prompt: prompt,
-  model: model,
-  count: parseInt(document.getElementById('countSelect').value),
-  source_images: uploadedFiles.map(f => ({
-    name: f.name,
-    data: f.compressedDataUrl,
-    mime: f.mime
-  }))
-})
-   
-        # ==========================================================
-        # IMAGE-TO-VIDEO (I2V) when images are uploaded
-        # ==========================================================
-        if has_images:
-            first_image = image_data_uris[0]  # primary keyframe
-            if model == 'veo':
-                # Veo 3 Fast supports image-to-video via image input
-                endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
-                base_payload = {"input": {
-                    "prompt": prompt,
-                    "image": first_image,
-                    "enhance_prompt": True,
-                    "duration": 8,
-                    "resolution": "720p",
-                    "aspect_ratio": "16:9"
-                }}
-            elif model == 'kling':
-                # Kling 2.1 image-to-video
-                endpoint = "https://api.replicate.com/v1/models/kwaivgi/kling-v2.1-master/predictions"
-                base_payload = {"input": {
-                    "prompt": prompt,
-                    "start_image": first_image,
-                    "duration": 5,
-                    "aspect_ratio": "16:9"
-                }}
-            elif model == 'hailuo':
-                # Minimax Hailuo 02 image-to-video
-                endpoint = "https://api.replicate.com/v1/models/minimax/hailuo-02/predictions"
-                base_payload = {"input": {
-                    "prompt": prompt,
-                    "first_frame_image": first_image,
-                    "duration": 6,
-                    "resolution": "768p"
-                }}
-            else:
-                # Wan 2.2 Image-to-Video
-                endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-i2v-fast/predictions"
-                base_payload = {"input": {
-                    "prompt": prompt,
-                    "image": first_image,
-                    "num_frames": 81,
-                    "resolution": "720p",
-                    "go_fast": True,
-                    "aspect_ratio": "16:9",
-                    "frames_per_second": 16
-                }}
-        # ==========================================================
-        # TEXT-TO-VIDEO (T2V) when no images uploaded
-        # ==========================================================
-        else:
-            if model == 'veo':
-                endpoint = "https://api.replicate.com/v1/models/google/veo-3-fast/predictions"
-                base_payload = {"input": {"prompt": prompt, "enhance_prompt": True, "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}}
-            elif model == 'kling':
-                endpoint = "https://api.replicate.com/v1/models/kwaivgi/kling-v2.1-master/predictions"
-                base_payload = {"input": {"prompt": prompt, "duration": 5, "aspect_ratio": "16:9"}}
-            elif model == 'hailuo':
-                endpoint = "https://api.replicate.com/v1/models/minimax/hailuo-02/predictions"
-                base_payload = {"input": {"prompt": prompt, "duration": 6, "resolution": "768p"}}
-            else:
-                endpoint = "https://api.replicate.com/v1/models/wan-video/wan-2.2-t2v-fast/predictions"
-                base_payload = {"input": {"prompt": prompt, "num_frames": 81, "resolution": "720p", "go_fast": True, "aspect_ratio": "16:9", "frames_per_second": 16}}
-
-        video_urls = []
-
-        # Try batching 4 in one prediction first
-        try:
-            payload = json.loads(json.dumps(base_payload))
-           payload["input"]["num_outputs"] = count
-            resp = requests.post(endpoint, json=payload, headers=headers, timeout=30)
-            if resp.status_code not in (200, 201):
-                raise Exception("num_outputs=4 not supported")
-            pred = resp.json()
-            get_url = pred['urls']['get']
-            for _ in range(90):
-                time.sleep(2)
-                result = requests.get(get_url, headers=headers).json()
-                if result.get('status') == 'succeeded':
-                    output = result.get('output')
-                    if isinstance(output, list):
-                        video_urls = [o if isinstance(o, str) else o.get('video_url') or o.get('url') for o in output]
-                    elif isinstance(output, str):
-                        video_urls = [output]
-                    elif isinstance(output, dict):
-                        video_urls = [output.get('video_url') or output.get('url')]
-                    break
-                if result.get('status') == 'failed':
-                    raise Exception(result.get('error', 'Failed'))
-            if not video_urls:
-                raise Exception("No outputs")
-        except Exception:
-            # Fallback: fire 4 individual predictions in parallel
-            video_urls = []
-            pred_urls = []
-            for _ in range(count):
-                resp = requests.post(endpoint, json=base_payload, headers=headers, timeout=30)
-                if resp.status_code not in (200, 201):
-                    return jsonify({'error': f'Replicate API error: {resp.status_code} - {resp.text}'}), 500
-                pred = resp.json()
-                pred_urls.append(pred['urls']['get'])
-            for get_url in pred_urls:
-                for _ in range(90):
-                    time.sleep(2)
-                    result = requests.get(get_url, headers=headers).json()
-                    if result.get('status') == 'succeeded':
-                        output = result.get('output')
-                        if isinstance(output, str):
-                            video_urls.append(output)
-                        elif isinstance(output, list) and output:
-                            video_urls.append(output[0])
-                        elif isinstance(output, dict):
-                            video_urls.append(output.get('video_url') or output.get('url'))
-                        break
-                    if result.get('status') == 'failed':
-                        break
-
-        if not video_urls:
-            return jsonify({'error': 'Timeout or generation failed'}), 500
-
         return jsonify({'success': True, 'video_urls': video_urls})
 
     except Exception as e:
