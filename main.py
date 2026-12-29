@@ -516,6 +516,7 @@ QUICK_GENERATE_CONTENT = """
         document.getElementById('quickPrompt').value = '';
         document.getElementById('quickResult').style.display = 'none';
     };
+    body: JSON.stringify({ prompt: prompt, model: model, count: parseInt(document.getElementById('countSelect').value) })
 </script>
 """
 
@@ -550,6 +551,20 @@ REPLICATE_VIDEO_CONTENT = """
 }
 .summary-bar { font-size: 0.85rem; color: #4f46e5; margin: 6px 0; }
 </style>
+
+<label>Select AI Model:</label>
+<select id="modelSelect" style="width:100%;padding:10px;border-radius:8px;margin-bottom:10px;">
+    <option value="wan">Wan 2.2 (Recommended)</option>
+    <option value="veo">Google Veo 3 (Strict filtering)</option>
+    <option value="kling">Kling 2.1</option>
+    <option value="hailuo">Hailuo 02</option>
+</select>
+
+<label>Number of videos:</label>
+<select id="countSelect" style="width:100%;padding:10px;border-radius:8px;margin-bottom:10px;">
+    <option value="1">1 video (cheapest)</option>
+    <option value="4">4 videos (compare)</option>
+</select>
 
 <div style="margin-bottom:15px;">
     <label>Select AI Model:</label>
@@ -886,13 +901,12 @@ def admin_generate_replicate_video():
 
     data = request.json or {}
     prompt = data.get('prompt', '').strip()
-    model = data.get('model', 'wan')
-    source_images = data.get('source_images', [])  # list of {name, data (dataURL), mime}
+model = data.get('model', 'wan')
+count = int(data.get('count', 1))   # <-- new line
+if not prompt:
+    return jsonify({'error': 'Prompt is required'}), 400
 
-    if not prompt:
-        return jsonify({'error': 'Prompt is required'}), 400
-
-    # Convert base64 dataURLs to raw bytes or data URIs Replicate accepts
+# Convert base64 dataURLs to raw bytes or data URIs Replicate accepts
     image_data_uris = [img['data'] for img in source_images if img.get('data')]
     has_images = len(image_data_uris) > 0
 
@@ -967,7 +981,7 @@ def admin_generate_replicate_video():
         # Try batching 4 in one prediction first
         try:
             payload = json.loads(json.dumps(base_payload))
-            payload["input"]["num_outputs"] = 4
+           payload["input"]["num_outputs"] = count
             resp = requests.post(endpoint, json=payload, headers=headers, timeout=30)
             if resp.status_code not in (200, 201):
                 raise Exception("num_outputs=4 not supported")
@@ -993,7 +1007,7 @@ def admin_generate_replicate_video():
             # Fallback: fire 4 individual predictions in parallel
             video_urls = []
             pred_urls = []
-            for _ in range(4):
+            for _ in range(count):
                 resp = requests.post(endpoint, json=base_payload, headers=headers, timeout=30)
                 if resp.status_code not in (200, 201):
                     return jsonify({'error': f'Replicate API error: {resp.status_code} - {resp.text}'}), 500
